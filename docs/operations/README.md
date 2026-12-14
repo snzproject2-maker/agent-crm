@@ -56,8 +56,8 @@
 
 Порядок действий (черновик):
 1. Установить Gitea, создать пользователей: `brain` (агент/преподаватель) и `student`.
-2. Создать репозиторий `second-brain`, выдать `student` права на push.
-3. Kali: `git remote add origin <http://машина3:3000/brain/second-brain.git>`.
+2. Создать репозиторий `agent-crm`, выдать `student` права на push.
+3. Kali: `git remote add origin <http://машина3:3000/brain/agent-crm.git>`.
 4. Машина 3: Obsidian → клонировать тот же репозиторий как vault,
    настроить плагин Obsidian Git (автоподтягивание/отправка).
 5. Проверка цикла: коммит на Kali → pull в Obsidian → правка ученика →

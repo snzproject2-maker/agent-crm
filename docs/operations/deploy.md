@@ -67,7 +67,7 @@ Tailscale даёт всем трём машинам личную VPN-сеть (�
 | Gitea в Docker Desktop | ★ | тяжелее всего |
 
 **Принято:** хаб — приватный репозиторий
-`https://github.com/snzproject2-maker/second-brain` (аккаунт проекта
+`https://github.com/snzproject2-maker/agent-crm` (аккаунт проекта
 `snzproject2-maker`). Для Obsidian на ПК заказчика выпустить отдельный
 fine-grained токен только на этот репозиторий (Contents: Read and write);
 рабочий токен владельца в репозиторий не класть.
