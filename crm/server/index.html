@@ -147,10 +147,37 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
             <button class="btn" onclick="testGitea()">Проверить</button>
             <button class="btn primary" onclick="pushGitea()">Отправить доску сейчас</button>
           </div>
-          <h3 style="margin-top:14px">Рабочая станция — машина 2 (ЛИРА)</h3>
-          <input id="stWsHost" placeholder="хост/IP" style="width:100%;margin-bottom:6px">
-          <input id="stWsUser" placeholder="SSH-пользователь" style="width:100%">
-          <p class="sub">Реквизиты сохраняются; автоматическая связка появится после сборки машины.</p>
+          <h3 style="margin-top:14px">SSH — рабочая станция (машина 2, ЛИРА)</h3>
+          <div style="display:flex;gap:6px;margin-bottom:6px">
+            <input id="stWsHost" placeholder="хост/IP" style="flex:2">
+            <input id="stWsPort" placeholder="порт" value="22" style="width:70px">
+            <input id="stWsUser" placeholder="пользователь" style="flex:1">
+          </div>
+          <select id="stWsAuth" style="width:100%;margin-bottom:6px">
+            <option value="password">вход по паролю</option>
+            <option value="key">вход по ключу</option>
+          </select>
+          <input id="stWsPass" type="password" placeholder="пароль" style="width:100%;margin-bottom:6px">
+          <textarea id="stWsKey" rows="3" placeholder="приватный ключ (OpenSSH), если вход по ключу" style="width:100%;margin-bottom:8px"></textarea>
+          <div style="display:flex;gap:8px;margin-bottom:8px">
+            <button class="btn" onclick="sshTest('ws')">Проверить SSH</button>
+          </div>
+          <h3 style="margin-top:6px">SSH — машина 3 (Windows + Obsidian)</h3>
+          <div style="display:flex;gap:6px;margin-bottom:6px">
+            <input id="stM3Host" placeholder="хост/IP" style="flex:2">
+            <input id="stM3Port" placeholder="порт" value="22" style="width:70px">
+            <input id="stM3User" placeholder="пользователь" style="flex:1">
+          </div>
+          <select id="stM3Auth" style="width:100%;margin-bottom:6px">
+            <option value="password">вход по паролю</option>
+            <option value="key">вход по ключу</option>
+          </select>
+          <input id="stM3Pass" type="password" placeholder="пароль" style="width:100%;margin-bottom:6px">
+          <textarea id="stM3Key" rows="3" placeholder="приватный ключ (OpenSSH), если вход по ключу" style="width:100%;margin-bottom:8px"></textarea>
+          <div style="display:flex;gap:8px">
+            <button class="btn" onclick="sshTest('m3')">Проверить SSH</button>
+          </div>
+          <p class="sub" style="margin-top:6px">SSH хранится в базе CRM, наружу не отдаётся (агент видит маски).</p>
         </div>
         <div class="card">
           <h3>Правила автоматизации (работают сами)</h3>
@@ -482,7 +509,17 @@ function loadSettings(){
     document.getElementById('stAutoApproveHours').value=s.auto_approve_hours||'48';
     document.getElementById('stFaq').checked=s.faq_enabled==='1';
     document.getElementById('stWsHost').value=s.ws_host||'';
+    document.getElementById('stWsPort').value=s.ws_ssh_port||'22';
     document.getElementById('stWsUser').value=s.ws_ssh_user||'';
+    document.getElementById('stWsAuth').value=s.ws_auth||'password';
+    document.getElementById('stWsPass').value=s.ws_password||'';
+    document.getElementById('stWsKey').value=s.ws_key||'';
+    document.getElementById('stM3Host').value=s.m3_host||'';
+    document.getElementById('stM3Port').value=s.m3_ssh_port||'22';
+    document.getElementById('stM3User').value=s.m3_ssh_user||'';
+    document.getElementById('stM3Auth').value=s.m3_auth||'password';
+    document.getElementById('stM3Pass').value=s.m3_password||'';
+    document.getElementById('stM3Key').value=s.m3_key||'';
     let faq=[]; try{faq=JSON.parse(s.faq||'[]')}catch(e){}
     document.getElementById('stFaqLines').value=faq.map(f=>(f.keywords||[]).join(', ')+' => '+f.answer).join('\n');
     loadAutoLog();
@@ -503,9 +540,42 @@ function saveSettings(){
     faq_enabled:document.getElementById('stFaq').checked?'1':'0',
     ws_host:document.getElementById('stWsHost').value.trim(),
     ws_ssh_user:document.getElementById('stWsUser').value.trim(),
+    ws_ssh_port:document.getElementById('stWsPort').value.trim()||'22',
+    ws_auth:document.getElementById('stWsAuth').value,
+    ws_password:document.getElementById('stWsPass').value,
+    ws_key:document.getElementById('stWsKey').value,
+    m3_host:document.getElementById('stM3Host').value.trim(),
+    m3_ssh_user:document.getElementById('stM3User').value.trim(),
+    m3_ssh_port:document.getElementById('stM3Port').value.trim()||'22',
+    m3_auth:document.getElementById('stM3Auth').value,
+    m3_password:document.getElementById('stM3Pass').value,
+    m3_key:document.getElementById('stM3Key').value,
     faq_lines:document.getElementById('stFaqLines').value.split('\n').map(l=>l.trim()).filter(l=>l)
   };
   api('/settings',{method:'PUT',body:JSON.stringify(body)}).then(()=>{loadSettings();}).catch(alertErr);
+}
+function saveSshFields(target){
+  if(target==='m3'){
+    return api('/settings',{method:'PUT',body:JSON.stringify({
+      m3_host:document.getElementById('stM3Host').value.trim(),
+      m3_ssh_user:document.getElementById('stM3User').value.trim(),
+      m3_ssh_port:document.getElementById('stM3Port').value.trim()||'22',
+      m3_auth:document.getElementById('stM3Auth').value,
+      m3_password:document.getElementById('stM3Pass').value,
+      m3_key:document.getElementById('stM3Key').value})});
+  }
+  return api('/settings',{method:'PUT',body:JSON.stringify({
+    ws_host:document.getElementById('stWsHost').value.trim(),
+    ws_ssh_user:document.getElementById('stWsUser').value.trim(),
+    ws_ssh_port:document.getElementById('stWsPort').value.trim()||'22',
+    ws_auth:document.getElementById('stWsAuth').value,
+    ws_password:document.getElementById('stWsPass').value,
+    ws_key:document.getElementById('stWsKey').value})});
+}
+function sshTest(target){
+  saveSshFields(target).then(()=>api('/settings/ssh/test',{method:'POST',body:JSON.stringify({target})}))
+  .then(j=>alert('SSH OK:\n'+j.output))
+  .catch(e=>alert('SSH ошибка: '+e.message));
 }
 function saveGiteaFields(){
   return api('/settings',{method:'PUT',body:JSON.stringify({

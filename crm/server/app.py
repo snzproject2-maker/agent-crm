@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, date, timedelta
 
+import paramiko
 from flask import Flask, request, jsonify, session, send_from_directory
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -697,6 +698,16 @@ DEFAULT_SETTINGS = {
     ], ensure_ascii=False),
     "ws_host": "",
     "ws_ssh_user": "",
+    "ws_ssh_port": "22",
+    "ws_auth": "password",
+    "ws_password": "",
+    "ws_key": "",
+    "m3_host": "",
+    "m3_ssh_user": "",
+    "m3_ssh_port": "22",
+    "m3_auth": "password",
+    "m3_password": "",
+    "m3_key": "",
     "sync_interval_min": "5",
 }
 
@@ -824,6 +835,87 @@ def scheduler_loop():
         time.sleep(60)
 
 
+def ssh_connect(s):
+    """Подключение по SSH через paramiko. s — настройки цели (ws_*/m3_*)."""
+    host = s.get("host", "").strip()
+    port = int(s.get("port", "22") or 22)
+    user = s.get("user", "").strip()
+    if not (host and user):
+        raise ValueError("заполните хост и пользователя")
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    if s.get("auth") == "key":
+        key_text = s.get("key", "")
+        if not key_text:
+            raise ValueError("вставьте приватный ключ")
+        import io
+        key = None
+        for cls in (paramiko.RSAKey, paramiko.Ed25519Key, paramiko.ECDSAKey):
+            try:
+                key = cls.from_private_key(io.StringIO(key_text))
+                break
+            except Exception:
+                continue
+        if key is None:
+            raise ValueError("не удалось разобрать ключ (нужен OpenSSH-формат)")
+        client.connect(host, port=port, username=user, pkey=key,
+                       look_for_keys=False, allow_agent=False, timeout=10)
+    else:
+        client.connect(host, port=port, username=user,
+                       password=s.get("password", ""),
+                       look_for_keys=False, allow_agent=False, timeout=10)
+    return client
+
+
+def ssh_target(target):
+    s = get_settings()
+    if target == "m3":
+        return {"host": s.get("m3_host", ""), "port": s.get("m3_ssh_port", "22"),
+                "user": s.get("m3_ssh_user", ""), "auth": s.get("m3_auth", "password"),
+                "password": s.get("m3_password", ""), "key": s.get("m3_key", "")}
+    return {"host": s.get("ws_host", ""), "port": s.get("ws_ssh_port", "22"),
+            "user": s.get("ws_ssh_user", ""), "auth": s.get("ws_auth", "password"),
+            "password": s.get("ws_password", ""), "key": s.get("ws_key", "")}
+
+
+@app.route("/api/settings/ssh/test", methods=["POST"])
+def api_ssh_test():
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    target = (request.get_json(silent=True) or {}).get("target", "ws")
+    try:
+        client = ssh_connect(ssh_target(target))
+        _, out, errout = client.exec_command("hostname && whoami", timeout=15)
+        res = (out.read().decode(errors="replace") + errout.read().decode(errors="replace")).strip()
+        client.close()
+        log_event(u["id"], f"[авто] SSH-проверка ({target}) успешна: {res[:60]}")
+        return jsonify({"ok": True, "output": res or "подключение установлено"})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
+
+@app.route("/api/settings/ssh/exec", methods=["POST"])
+def api_ssh_exec():
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    target = data.get("target", "ws")
+    command = (data.get("command") or "").strip()
+    if not command:
+        return jsonify({"error": "пустая команда"}), 400
+    try:
+        client = ssh_connect(ssh_target(target))
+        _, out, errout = client.exec_command(command, timeout=30)
+        res = (out.read(5000).decode(errors="replace") + errout.read(2000).decode(errors="replace")).strip()
+        client.close()
+        log_event(u["id"], f"[авто] SSH-команда ({target}): {command[:60]}")
+        return jsonify({"ok": True, "output": res})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
+
 # --- settings endpoints ---------------------------------------------------------
 @app.route("/api/settings", methods=["GET"])
 def api_settings_get():
@@ -832,7 +924,8 @@ def api_settings_get():
         return err, code
     s = get_settings()
     if u["role"] != "owner":
-        s["gitea_token"] = "•••" if s.get("gitea_token") else ""
+        for k in ("gitea_token", "ws_password", "ws_key", "m3_password", "m3_key"):
+            s[k] = "•••" if s.get(k) else ""
     return jsonify({"settings": s})
 
 
