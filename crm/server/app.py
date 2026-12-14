@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+CRM «Второй мозг» — веб-прототип v2.
+Flask + SQLite. Роли: owner / agent / student. API для агента.
+Доска экспортируется в crm/board.md (формат Obsidian Kanban).
+"""
+import base64
+import hashlib
+import json
+import os
+import sqlite3
+import threading
+import secrets
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, date, timedelta
+
+from flask import Flask, request, jsonify, session, send_from_directory
+from werkzeug.security import generate_password_hash, check_password_hash
+
+BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(SERVER_DIR, "crm.db")
+SECRET_PATH = os.path.join(SERVER_DIR, "secret.key")
+BOARD_PATH = os.path.join(BASE, "crm", "board.md")
+
+app = Flask(__name__)
+
+if os.path.exists(SECRET_PATH):
+    app.secret_key = open(SECRET_PATH, "rb").read()
+else:
+    key = secrets.token_bytes(32)
+    with open(SECRET_PATH, "wb") as f:
+        f.write(key)
+    app.secret_key = key
+
+_lock = threading.Lock()
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.row_factory = sqlite3.Row
+db.execute("PRAGMA journal_mode=WAL")
+
+
+def q(sql, args=()):
+    with _lock:
+        cur = db.execute(sql, args)
+        rows = cur.fetchall()
+        db.commit()
+        return [dict(r) for r in rows]
+
+
+def q1(sql, args=()):
+    rows = q(sql, args)
+    return rows[0] if rows else None
+
+
+def now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def log_event(user_id, body):
+    q("INSERT INTO events(user_id, body, created) VALUES(?,?,?)", (user_id, body, now()))
+
+
+def init_db():
+    with _lock:
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS users(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            display TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('owner','agent','student')),
+            password_hash TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS tasks(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            description TEXT DEFAULT '',
+            assignee_id INTEGER REFERENCES users(id),
+            creator_id INTEGER REFERENCES users(id),
+            status TEXT NOT NULL DEFAULT 'queue'
+                CHECK(status IN ('queue','in_progress','review','done')),
+            module TEXT DEFAULT '00',
+            lesson_num TEXT DEFAULT '',
+            due TEXT DEFAULT '',
+            created TEXT NOT NULL,
+            updated TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS comments(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id),
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            body TEXT NOT NULL,
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS questions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id INTEGER NOT NULL REFERENCES users(id),
+            title TEXT NOT NULL,
+            status TEXT DEFAULT 'opened',
+            unread_agent INTEGER NOT NULL DEFAULT 1,
+            unread_student INTEGER NOT NULL DEFAULT 0,
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS messages(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            question_id INTEGER NOT NULL REFERENCES questions(id),
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            body TEXT NOT NULL,
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS events(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER REFERENCES users(id),
+            body TEXT NOT NULL,
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings(
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        """)
+        # миграции для уже существующей базы
+        cols = [r[1] for r in db.execute("PRAGMA table_info(users)").fetchall()]
+        if "active" not in cols:
+            db.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+        tcols = [r[1] for r in db.execute("PRAGMA table_info(tasks)").fetchall()]
+        if "lesson_num" not in tcols:
+            db.execute("ALTER TABLE tasks ADD COLUMN lesson_num TEXT DEFAULT ''")
+        if "reminded" not in tcols:
+            db.execute("ALTER TABLE tasks ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0")
+        if "overdue_flagged" not in tcols:
+            db.execute("ALTER TABLE tasks ADD COLUMN overdue_flagged INTEGER NOT NULL DEFAULT 0")
+        if "auto_approved" not in tcols:
+            db.execute("ALTER TABLE tasks ADD COLUMN auto_approved INTEGER NOT NULL DEFAULT 0")
+        qcols = [r[1] for r in db.execute("PRAGMA table_info(questions)").fetchall()]
+        if "unread_agent" not in qcols:
+            db.execute("ALTER TABLE questions ADD COLUMN unread_agent INTEGER NOT NULL DEFAULT 1")
+        if "unread_student" not in qcols:
+            db.execute("ALTER TABLE questions ADD COLUMN unread_student INTEGER NOT NULL DEFAULT 0")
+        db.commit()
+
+
+def seed():
+    if q1("SELECT COUNT(*) c FROM users")["c"] > 0:
+        return
+    users = [
+        ("owner", "Владелец", "owner", "owner123"),
+        ("agent", "Агент", "agent", "agent123"),
+        ("student1", "Ученик 1", "student", "student123"),
+        ("student2", "Ученик 2", "student", "student123"),
+        ("student3", "Ученик 3", "student", "student123"),
+    ]
+    for u, d, r, p in users:
+        q("INSERT INTO users(username,display,role,password_hash,active,created) VALUES(?,?,?,?,1,?)",
+          (u, d, r, generate_password_hash(p), now()))
+    sid = q1("SELECT id FROM users WHERE username='student1'")["id"]
+    aid = q1("SELECT id FROM users WHERE username='agent'")["id"]
+    tasks = [
+        ("00-01. Зачем архитектору-конструктору ЛИРА", sid, "queue", "00", "01", "2026-12-20"),
+        ("00-02. Три машины: что где находится", sid, "in_progress", "00", "02", "2026-12-21"),
+        ("00-03. Настроить Obsidian Git и сделать первый push", sid, "review", "00", "03", "2026-12-22"),
+        ("01-01. Балка на двух опорах: собрать схему", q1("SELECT id FROM users WHERE username='student2'")["id"], "queue", "01", "01", "2026-12-25"),
+        ("00-01. Конспект «Зачем ЛИРА»", q1("SELECT id FROM users WHERE username='student3'")["id"], "done", "00", "01", "2026-12-19"),
+    ]
+    for t, a, s, m, ln, due in tasks:
+        q("INSERT INTO tasks(title,description,assignee_id,creator_id,status,module,lesson_num,due,created,updated) "
+          "VALUES(?,?,?,?,?,?,?,?,?,?)",
+          (t, "", a, aid, s, m, ln, due, now(), now()))
+    log_event(aid, "CRM запущена: созданы стартовые задачи")
+
+
+# --- markdown export ---------------------------------------------------------
+STATUS_COL = {"queue": "Очередь", "in_progress": "В работе",
+              "review": "На проверке", "done": "Готово"}
+
+
+def export_board():
+    lines = ["---", "kanban-plugin: basic", "---", ""]
+    for st, name in STATUS_COL.items():
+        lines.append(f"## {name}")
+        lines.append("")
+        rows = q("SELECT t.*, u.display disp FROM tasks t JOIN users u ON u.id=t.assignee_id "
+                 "WHERE t.status=? ORDER BY t.due", (st,))
+        for r in rows:
+            due = f" 📅 {r['due']}" if r["due"] else ""
+            mark = "x" if st == "done" else " "
+            lines.append(f"- [{mark}] {r['title']}{due} — {r['disp']}")
+        lines.append("")
+    lines.append("%% kanban:settings")
+    lines.append("```")
+    lines.append('{"kanban-plugin":"basic"}')
+    lines.append("```")
+    lines.append("%%")
+    os.makedirs(os.path.dirname(BOARD_PATH), exist_ok=True)
+    with open(BOARD_PATH, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+# --- helpers ------------------------------------------------------------------
+def current_user():
+    uid = session.get("uid")
+    if not uid:
+        return None
+    return q1("SELECT * FROM users WHERE id=?", (uid,))
+
+
+def require_role(*roles):
+    u = current_user()
+    if not u:
+        return None, jsonify({"error": "требуется вход"}), 401
+    if roles and u["role"] not in roles:
+        return None, jsonify({"error": "нет прав"}), 403
+    return u, None, None
+
+
+def task_full(task_id):
+    t = q1("SELECT * FROM tasks WHERE id=?", (task_id,))
+    if not t:
+        return None
+    t["assignee"] = q1("SELECT id,username,display,role FROM users WHERE id=?", (t["assignee_id"],))
+    t["creator"] = q1("SELECT id,username,display,role FROM users WHERE id=?", (t["creator_id"],))
+    t["comments"] = q("SELECT c.*, u.display author, u.role FROM comments c "
+                      "JOIN users u ON u.id=c.user_id WHERE c.task_id=? ORDER BY c.id", (task_id,))
+    return t
+
+
+# --- auth ---------------------------------------------------------------------
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    data = request.get_json(silent=True) or {}
+    u = q1("SELECT * FROM users WHERE username=?", (data.get("username", ""),))
+    if not u or not check_password_hash(u["password_hash"], data.get("password", "")):
+        return jsonify({"error": "неверный логин или пароль"}), 401
+    if not u["active"]:
+        return jsonify({"error": "учётная запись отключена"}), 403
+    session["uid"] = u["id"]
+    return jsonify({"ok": True, "user": {"id": u["id"], "username": u["username"],
+                                         "display": u["display"], "role": u["role"]}})
+
+
+@app.route("/api/logout", methods=["POST"])
+def api_logout():
+    session.clear()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/me")
+def api_me():
+    u = current_user()
+    if not u:
+        return jsonify({"user": None})
+    return jsonify({"user": {"id": u["id"], "username": u["username"],
+                             "display": u["display"], "role": u["role"]}})
+
+
+# --- tasks --------------------------------------------------------------------
+@app.route("/api/tasks", methods=["GET"])
+def api_tasks():
+    u, err, code = require_role()
+    if err:
+        return err, code
+    if u["role"] == "student":
+        rows = q("SELECT t.*, u.display assignee_name FROM tasks t JOIN users u ON u.id=t.assignee_id "
+                 "WHERE t.assignee_id=? ORDER BY t.due, t.id", (u["id"],))
+    else:
+        rows = q("SELECT t.*, u.display assignee_name FROM tasks t JOIN users u ON u.id=t.assignee_id "
+                 "ORDER BY t.due, t.id")
+    return jsonify({"tasks": rows})
+
+
+@app.route("/api/tasks", methods=["POST"])
+def api_create_task():
+    u, err, code = require_role("owner", "agent")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    title = (data.get("title") or "").strip()
+    if not title:
+        return jsonify({"error": "нужен заголовок"}), 400
+    assignee_id = data.get("assignee_id")
+    assignee = q1("SELECT * FROM users WHERE id=?", (assignee_id,)) if assignee_id else None
+    if not assignee:
+        return jsonify({"error": "выберите исполнителя"}), 400
+    status = data.get("status") if data.get("status") in STATUS_COL else "queue"
+    q("INSERT INTO tasks(title,description,assignee_id,creator_id,status,module,lesson_num,due,created,updated) "
+      "VALUES(?,?,?,?,?,?,?,?,?,?)",
+      (title, data.get("description", ""), assignee_id, u["id"], status,
+       data.get("module", "00"), data.get("lesson_num", ""), data.get("due", ""), now(), now()))
+    tid = q1("SELECT last_insert_rowid() id")["id"]
+    log_event(u["id"], f"создал задачу «{title}» для {assignee['display']}")
+    export_board()
+    return jsonify({"ok": True, "id": tid}), 201
+
+
+@app.route("/api/tasks/<int:tid>", methods=["GET"])
+def api_task_get(tid):
+    u, err, code = require_role()
+    if err:
+        return err, code
+    t = task_full(tid)
+    if not t:
+        return jsonify({"error": "задача не найдена"}), 404
+    if u["role"] == "student" and t["assignee_id"] != u["id"]:
+        return jsonify({"error": "нет прав"}), 403
+    return jsonify({"task": t})
+
+
+@app.route("/api/tasks/<int:tid>/move", methods=["POST"])
+def api_task_move(tid):
+    u, err, code = require_role()
+    if err:
+        return err, code
+    t = q1("SELECT * FROM tasks WHERE id=?", (tid,))
+    if not t:
+        return jsonify({"error": "задача не найдена"}), 404
+    new = (request.get_json(silent=True) or {}).get("to")
+    if new not in STATUS_COL:
+        return jsonify({"error": "неверный статус"}), 400
+    if u["role"] == "student":
+        if t["assignee_id"] != u["id"]:
+            return jsonify({"error": "нет прав"}), 403
+        if (t["status"], new) not in (("queue", "in_progress"), ("in_progress", "review")):
+            return jsonify({"error": "недоступный переход"}), 403
+    else:
+        if new == "done" and t["status"] != "review":
+            return jsonify({"error": "в «Готово» можно только с «На проверке»"}), 400
+    q("UPDATE tasks SET status=?, updated=? WHERE id=?", (new, now(), tid))
+    log_event(u["id"], f"задача «{t['title']}» → {STATUS_COL[new]}")
+    export_board()
+    return jsonify({"ok": True, "task": task_full(tid)})
+
+
+@app.route("/api/tasks/<int:tid>/comments", methods=["POST"])
+def api_task_comment(tid):
+    u, err, code = require_role()
+    if err:
+        return err, code
+    t = q1("SELECT * FROM tasks WHERE id=?", (tid,))
+    if not t:
+        return jsonify({"error": "задача не найдена"}), 404
+    if u["role"] == "student" and t["assignee_id"] != u["id"]:
+        return jsonify({"error": "нет прав"}), 403
+    body = (request.get_json(silent=True) or {}).get("body", "").strip()
+    if not body:
+        return jsonify({"error": "пустой комментарий"}), 400
+    q("INSERT INTO comments(task_id,user_id,body,created) VALUES(?,?,?,?)", (tid, u["id"], body, now()))
+    log_event(u["id"], f"комментарий к задаче «{t['title']}»")
+    return jsonify({"ok": True, "task": task_full(tid)})
+
+
+# --- dashboard -----------------------------------------------------------------
+@app.route("/api/dashboard")
+def api_dashboard():
+    u, err, code = require_role()
+    if err:
+        return err, code
+    if u["role"] == "student":
+        student_filter = "AND t.assignee_id=%d" % u["id"]
+        student_ids = [u["id"]]
+    else:
+        student_filter = ""
+        student_ids = [r["id"] for r in q("SELECT id FROM users WHERE role='student'")]
+    counts = {}
+    for st in STATUS_COL:
+        counts[st] = q1(f"SELECT COUNT(*) c FROM tasks WHERE status='{st}' {student_filter}")["c"]
+    overdue = q1(f"SELECT COUNT(*) c FROM tasks WHERE due<>'' AND due<date('now') "
+                 f"AND status IN ('queue','in_progress','review') {student_filter}")["c"]
+    students = []
+    for sid in student_ids:
+        s = q1("SELECT * FROM users WHERE id=?", (sid,))
+        total = q1("SELECT COUNT(*) c FROM tasks WHERE assignee_id=?", (sid,))["c"]
+        done = q1("SELECT COUNT(*) c FROM tasks WHERE assignee_id=? AND status='done'", (sid,))["c"]
+        review = q1("SELECT COUNT(*) c FROM tasks WHERE assignee_id=? AND status='review'", (sid,))["c"]
+        students.append({"id": sid, "display": s["display"], "total": total, "done": done,
+                         "review": review,
+                         "progress": round(done * 100 / total) if total else 0})
+    events = q("SELECT e.*, u.display author FROM events e LEFT JOIN users u ON u.id=e.user_id "
+               "ORDER BY e.id DESC LIMIT 10")
+    unread_q = q1("SELECT COUNT(*) c FROM questions WHERE unread_agent=1")["c"] if u["role"] != "student" \
+        else q1("SELECT COUNT(*) c FROM questions WHERE student_id=? AND unread_student=1", (u["id"],))["c"]
+    return jsonify({"counts": counts, "overdue": overdue, "students": students,
+                    "events": events, "unread_questions": unread_q})
+
+
+# --- questions -----------------------------------------------------------------
+@app.route("/api/questions", methods=["GET"])
+def api_questions():
+    u, err, code = require_role()
+    if err:
+        return err, code
+    if u["role"] == "student":
+        rows = q("SELECT * FROM questions WHERE student_id=? ORDER BY id DESC", (u["id"],))
+        for r in rows:
+            r["student_name"] = u["display"]
+            r["unread"] = r["unread_student"]
+    else:
+        rows = q("SELECT q.*, s.display student_name FROM questions q "
+                 "JOIN users s ON s.id=q.student_id ORDER BY q.id DESC")
+        for r in rows:
+            r["unread"] = r["unread_agent"]
+    return jsonify({"questions": rows})
+
+
+@app.route("/api/questions", methods=["POST"])
+def api_question_create():
+    u, err, code = require_role("student")
+    if err:
+        return err, code
+    title = (request.get_json(silent=True) or {}).get("title", "").strip()
+    if not title:
+        return jsonify({"error": "нужна тема вопроса"}), 400
+    q("INSERT INTO questions(student_id,title,status,unread_agent,unread_student,created) "
+      "VALUES(?,?,'opened',1,0,?)", (u["id"], title, now()))
+    qid = q1("SELECT last_insert_rowid() id")["id"]
+    log_event(u["id"], f"задал вопрос: {title}")
+    # Автоответ из FAQ — работает без участия агента
+    s = get_settings()
+    if s.get("faq_enabled") == "1":
+        try:
+            faq = json.loads(s.get("faq") or "[]")
+        except Exception:
+            faq = []
+        low = title.lower()
+        for item in faq:
+            if any(k.lower() in low for k in item.get("keywords", [])):
+                bot = bot_user()
+                if bot:
+                    q("INSERT INTO messages(question_id,user_id,body,created) VALUES(?,?,?,?)",
+                      (qid, bot["id"], item["answer"], now()))
+                    q("UPDATE questions SET status='answered', unread_agent=0, unread_student=1 WHERE id=?", (qid,))
+                    log_event(bot["id"], f"[авто] FAQ-ответ на вопрос «{title}»")
+                break
+    return jsonify({"ok": True}), 201
+
+
+@app.route("/api/questions/<int:qid>/messages", methods=["GET"])
+def api_question_messages(qid):
+    u, err, code = require_role()
+    if err:
+        return err, code
+    qq = q1("SELECT * FROM questions WHERE id=?", (qid,))
+    if not qq:
+        return jsonify({"error": "вопрос не найден"}), 404
+    if u["role"] == "student" and qq["student_id"] != u["id"]:
+        return jsonify({"error": "нет прав"}), 403
+    msgs = q("SELECT m.*, u.display author, u.role FROM messages m JOIN users u ON u.id=m.user_id "
+             "WHERE m.question_id=? ORDER BY m.id", (qid,))
+    if u["role"] == "student":
+        q("UPDATE questions SET unread_student=0 WHERE id=?", (qid,))
+    else:
+        q("UPDATE questions SET unread_agent=0 WHERE id=?", (qid,))
+    return jsonify({"question": qq, "messages": msgs})
+
+
+@app.route("/api/questions/<int:qid>/messages", methods=["POST"])
+def api_question_reply(qid):
+    u, err, code = require_role()
+    if err:
+        return err, code
+    qq = q1("SELECT * FROM questions WHERE id=?", (qid,))
+    if not qq:
+        return jsonify({"error": "вопрос не найден"}), 404
+    if u["role"] == "student" and qq["student_id"] != u["id"]:
+        return jsonify({"error": "нет прав"}), 403
+    body = (request.get_json(silent=True) or {}).get("body", "").strip()
+    if not body:
+        return jsonify({"error": "пустое сообщение"}), 400
+    q("INSERT INTO messages(question_id,user_id,body,created) VALUES(?,?,?,?)",
+      (qid, u["id"], body, now()))
+    if u["role"] == "student":
+        q("UPDATE questions SET status='opened', unread_agent=1, unread_student=0 WHERE id=?", (qid,))
+    else:
+        q("UPDATE questions SET status='answered', unread_agent=0, unread_student=1 WHERE id=?", (qid,))
+    log_event(u["id"], f"сообщение в вопросе «{qq['title']}»")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/questions/<int:qid>/close", methods=["POST"])
+def api_question_close(qid):
+    u, err, code = require_role("owner", "agent")
+    if err:
+        return err, code
+    qq = q1("SELECT * FROM questions WHERE id=?", (qid,))
+    if not qq:
+        return jsonify({"error": "вопрос не найден"}), 404
+    q("UPDATE questions SET status='closed', unread_agent=0 WHERE id=?", (qid,))
+    log_event(u["id"], f"закрыл вопрос «{qq['title']}»")
+    return jsonify({"ok": True})
+
+
+# --- users (админка) ------------------------------------------------------------
+@app.route("/api/users", methods=["GET"])
+def api_users():
+    u, err, code = require_role("owner", "agent")
+    if err:
+        return err, code
+    rows = q("SELECT id, username, display, role, active, created FROM users ORDER BY id")
+    for r in rows:
+        r["tasks_total"] = q1("SELECT COUNT(*) c FROM tasks WHERE assignee_id=?", (r["id"],))["c"]
+        r["tasks_done"] = q1("SELECT COUNT(*) c FROM tasks WHERE assignee_id=? AND status='done'", (r["id"],))["c"]
+    return jsonify({"users": rows})
+
+
+@app.route("/api/users", methods=["POST"])
+def api_user_create():
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    username = (data.get("username") or "").strip()
+    display = (data.get("display") or username).strip()
+    role = data.get("role") if data.get("role") in ("agent", "student") else "student"
+    password = data.get("password") or ""
+    if not username or len(password) < 6:
+        return jsonify({"error": "нужны логин и пароль от 6 символов"}), 400
+    if q1("SELECT id FROM users WHERE username=?", (username,)):
+        return jsonify({"error": "такой логин уже есть"}), 409
+    q("INSERT INTO users(username,display,role,password_hash,active,created) VALUES(?,?,?,?,1,?)",
+      (username, display, role, generate_password_hash(password), now()))
+    log_event(u["id"], f"добавил пользователя {username} ({role})")
+    return jsonify({"ok": True}), 201
+
+
+@app.route("/api/users/<int:uid>", methods=["PUT"])
+def api_user_update(uid):
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    target = q1("SELECT * FROM users WHERE id=?", (uid,))
+    if not target:
+        return jsonify({"error": "пользователь не найден"}), 404
+    data = request.get_json(silent=True) or {}
+    new_role = data.get("role", target["role"])
+    if new_role not in ("owner", "agent", "student"):
+        return jsonify({"error": "неверная роль"}), 400
+    if new_role != "owner" and target["role"] == "owner":
+        owners = q1("SELECT COUNT(*) c FROM users WHERE role='owner'")["c"]
+        if owners <= 1:
+            return jsonify({"error": "нельзя снять роль с единственного владельца"}), 400
+    display = (data.get("display") or target["display"]).strip()
+    q("UPDATE users SET role=?, display=? WHERE id=?", (new_role, display, uid))
+    log_event(u["id"], f"обновил пользователя {target['username']}: роль={new_role}")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/users/<int:uid>/password", methods=["POST"])
+def api_user_password(uid):
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    target = q1("SELECT * FROM users WHERE id=?", (uid,))
+    if not target:
+        return jsonify({"error": "пользователь не найден"}), 404
+    pw = (request.get_json(silent=True) or {}).get("password", "")
+    if len(pw) < 6:
+        return jsonify({"error": "пароль от 6 символов"}), 400
+    q("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(pw), uid))
+    log_event(u["id"], f"сбросил пароль для {target['username']}")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/users/<int:uid>/active", methods=["POST"])
+def api_user_active(uid):
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    target = q1("SELECT * FROM users WHERE id=?", (uid,))
+    if not target:
+        return jsonify({"error": "пользователь не найден"}), 404
+    if uid == u["id"]:
+        return jsonify({"error": "нельзя отключить самого себя"}), 400
+    active = 1 if (request.get_json(silent=True) or {}).get("active") else 0
+    q("UPDATE users SET active=? WHERE id=?", (active, uid))
+    log_event(u["id"], f"{'включил' if active else 'отключил'} пользователя {target['username']}")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/users/<int:uid>", methods=["DELETE"])
+def api_user_delete(uid):
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    target = q1("SELECT * FROM users WHERE id=?", (uid,))
+    if not target:
+        return jsonify({"error": "пользователь не найден"}), 404
+    if uid == u["id"]:
+        return jsonify({"error": "нельзя удалить самого себя"}), 400
+    tasks_n = q1("SELECT COUNT(*) c FROM tasks WHERE assignee_id=?", (uid,))["c"]
+    qs_n = q1("SELECT COUNT(*) c FROM questions WHERE student_id=?", (uid,))["c"]
+    if tasks_n or qs_n:
+        return jsonify({"error": f"у пользователя {tasks_n} задач и {qs_n} вопросов — переназначьте или закройте их"}), 409
+    q("DELETE FROM users WHERE id=?", (uid,))
+    log_event(u["id"], f"удалил пользователя {target['username']}")
+    return jsonify({"ok": True})
+
+
+# --- course --------------------------------------------------------------------
+COURSE = [
+    {"module": "00", "title": "Введение", "lessons": [
+        ("01", "Зачем архитектору-конструктору ЛИРА"),
+        ("02", "Три машины: что где находится"),
+        ("03", "Obsidian и git: конспекты и синхронизация")]},
+    {"module": "01", "title": "Основы строительной механики", "lessons": [
+        ("01", "Балка на двух опорах"), ("02", "Рама"), ("03", "Ферма"), ("04", "Плита")]},
+    {"module": "02", "title": "LIRA-CAD: моделирование", "lessons": [
+        ("01", "Оси и этажи"), ("02", "Стены и проёмы"), ("03", "Колонны и балки"),
+        ("04", "Перекрытия"), ("05", "Сборка здания")]},
+    {"module": "03", "title": "Нагрузки и сочетания", "lessons": [
+        ("01", "Виды нагрузок"), ("02", "РСУ")]},
+    {"module": "04", "title": "LIRA-FEM: расчёт ЖБК", "lessons": [
+        ("01", "Армирование плиты"), ("02", "Армирование колонны"), ("03", "Армирование стены")]},
+    {"module": "05", "title": "Фундаменты и грунт", "lessons": [
+        ("01", "Плитный фундамент")]},
+    {"module": "06", "title": "Дипломный проект: комплекс зданий", "lessons": []},
+]
+
+
+def lesson_status_for(student_id, module, num):
+    t = q1("SELECT * FROM tasks WHERE assignee_id=? AND module=? AND lesson_num=? "
+           "ORDER BY id DESC LIMIT 1", (student_id, module, num))
+    return t
+
+
+@app.route("/api/course")
+def api_course():
+    u, err, code = require_role()
+    if err:
+        return err, code
+    students = q("SELECT id, display FROM users WHERE role='student' ORDER BY id")
+    if u["role"] == "student":
+        view_id = u["id"]
+    else:
+        view_id = request.args.get("student_id", type=int) or (students[0]["id"] if students else None)
+    out = []
+    for m in COURSE:
+        lessons = []
+        cnt_done = cnt_with_task = 0
+        for num, title in m["lessons"]:
+            t = lesson_status_for(view_id, m["module"], num) if view_id else None
+            if t:
+                cnt_with_task += 1
+                if t["status"] == "done":
+                    cnt_done += 1
+            lessons.append({"num": num, "title": f"{m['module']}-{num}. {title}",
+                            "status": t["status"] if t else None,
+                            "task_id": t["id"] if t else None})
+        out.append({"module": m["module"], "title": m["title"], "lessons": lessons,
+                    "done": cnt_done, "total": cnt_with_task})
+    return jsonify({"course": out, "students": students, "view_id": view_id})
+
+
+@app.route("/api/course/assign", methods=["POST"])
+def api_course_assign():
+    u, err, code = require_role("owner", "agent")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    sid = data.get("student_id")
+    module = data.get("module")
+    num = data.get("lesson_num")
+    title = data.get("title")
+    student = q1("SELECT * FROM users WHERE id=? AND role='student'", (sid,))
+    if not student or not title:
+        return jsonify({"error": "нужны ученик и урок"}), 400
+    if lesson_status_for(sid, module, num):
+        return jsonify({"error": "урок уже назначен этому ученику"}), 409
+    q("INSERT INTO tasks(title,description,assignee_id,creator_id,status,module,lesson_num,due,created,updated) "
+      "VALUES(?,?,?,?,'queue',?,?,'',?,?)",
+      (title, "Урок курса. Изучить материал и выполнить практическое задание.",
+       sid, u["id"], module, num, now(), now()))
+    log_event(u["id"], f"назначил урок «{title}» → {student['display']}")
+    export_board()
+    return jsonify({"ok": True}), 201
+
+
+# --- settings & automation ------------------------------------------------------
+DEFAULT_SETTINGS = {
+    "gitea_url": "",
+    "gitea_token": "",
+    "gitea_repo": "",
+    "gitea_branch": "main",
+    "gitea_auto_push": "1",
+    "reminders_enabled": "1",
+    "reminder_hours": "24",
+    "overdue_flag_enabled": "1",
+    "auto_approve_enabled": "0",
+    "auto_approve_hours": "48",
+    "faq_enabled": "1",
+    "faq": json.dumps([
+        {"keywords": ["obsidian", "git"], "answer": "Автоответ: в настройках Obsidian Git проверь токен Gitea (вкладка Authentication) и адрес репозитория. После этого нажми Pull, затем Push."},
+        {"keywords": ["сетка осей", "оси"], "answer": "Автоответ: в САПФИР раздел «Сетка осей»: задай шаг по X и Y (например, 6000 мм), затем «Создать оси»."},
+        {"keywords": ["шарнир"], "answer": "Автоответ: шарнир задаётся в свойствах узла/стержня: назначь связи в узле или концевые шарниры стержня."},
+    ], ensure_ascii=False),
+    "ws_host": "",
+    "ws_ssh_user": "",
+    "sync_interval_min": "5",
+}
+
+
+def get_settings():
+    rows = q("SELECT key, value FROM settings")
+    merged = dict(DEFAULT_SETTINGS)
+    for r in rows:
+        merged[r["key"]] = r["value"]
+    return merged
+
+
+def set_settings(data):
+    for k, v in data.items():
+        if k in DEFAULT_SETTINGS:
+            q("INSERT INTO settings(key,value) VALUES(?,?) "
+              "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, str(v)))
+
+
+def bot_user():
+    return (q1("SELECT id FROM users WHERE role='agent' AND active=1 ORDER BY id LIMIT 1")
+            or q1("SELECT id FROM users WHERE role='owner' AND active=1 ORDER BY id LIMIT 1"))
+
+
+def gitea_api(url, token, method, path, payload=None):
+    req = urllib.request.Request(url.rstrip("/") + path,
+                                 data=json.dumps(payload).encode() if payload is not None else None,
+                                 headers={"Authorization": "token " + token,
+                                          "Content-Type": "application/json"},
+                                 method=method)
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read())
+
+
+def gitea_push_board(settings=None):
+    s = settings or get_settings()
+    url, token, repo = s.get("gitea_url", "").strip(), s.get("gitea_token", "").strip(), s.get("gitea_repo", "").strip()
+    branch = s.get("gitea_branch", "main").strip() or "main"
+    if not (url and token and repo):
+        return False, "Gitea не настроен (url/token/repo)"
+    with open(BOARD_PATH, encoding="utf-8") as f:
+        content = f.read()
+    b64 = base64.b64encode(content.encode()).decode()
+    path = f"/api/v1/repos/{repo}/contents/crm/board.md"
+    sha = None
+    try:
+        data = gitea_api(url, token, "GET", path)
+        sha = data.get("sha")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            return False, f"Gitea GET: {e.code}"
+    payload = {"message": "CRM: автосинхронизация доски", "content": b64, "branch": branch}
+    if sha:
+        payload["sha"] = sha
+    try:
+        gitea_api(url, token, "PUT", path, payload)
+        return True, "ok"
+    except urllib.error.HTTPError as e:
+        return False, f"Gitea PUT: {e.code} {e.read()[:200]}"
+
+
+def run_automation():
+    """Все правила выполняются раз в 60 секунд, без участия человека."""
+    s = get_settings()
+    bot = bot_user()
+    today = date.today()
+    agent_id = bot["id"] if bot else None
+
+    # 1. Напоминания о дедлайнах
+    if s.get("reminders_enabled") == "1":
+        horizon = (today + timedelta(hours=int(s.get("reminder_hours", "24") or 24))).isoformat()
+        rows = q("SELECT * FROM tasks WHERE reminded=0 AND due<>'' AND due<=? "
+                 "AND status IN ('queue','in_progress')", (horizon,))
+        for t in rows:
+            if agent_id:
+                q("INSERT INTO comments(task_id,user_id,body,created) VALUES(?,?,?,?)",
+                  (t["id"], agent_id,
+                   f"🔔 Автонапоминание: срок задачи — {t['due']}. Переведи её в работу и на проверку.",
+                   now()))
+            q("UPDATE tasks SET reminded=1 WHERE id=?", (t["id"],))
+            log_event(agent_id, f"[авто] напоминание по задаче «{t['title']}» (срок {t['due']})")
+
+    # 2. Флаги просрочки
+    if s.get("overdue_flag_enabled") == "1":
+        rows = q("SELECT * FROM tasks WHERE overdue_flagged=0 AND due<>'' AND due<? "
+                 "AND status IN ('queue','in_progress','review')", (today.isoformat(),))
+        for t in rows:
+            q("UPDATE tasks SET overdue_flagged=1 WHERE id=?", (t["id"],))
+            log_event(agent_id, f"[авто] просрочено: «{t['title']}» (дедлайн {t['due']})")
+
+    # 3. Авто-приёмка задач на проверке
+    if s.get("auto_approve_enabled") == "1":
+        hours = int(s.get("auto_approve_hours", "48") or 48)
+        cutoff = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M")
+        rows = q("SELECT * FROM tasks WHERE status='review' AND updated<=?", (cutoff,))
+        for t in rows:
+            q("UPDATE tasks SET status='done', auto_approved=1, updated=? WHERE id=?", (now(), t["id"]))
+            log_event(agent_id, f"[авто] задача «{t['title']}» принята автоматически "
+                                f"(была на проверке > {hours} ч)")
+            export_board()
+
+    # 4. Gitea-синхронизация доски
+    if s.get("gitea_auto_push") == "1" and s.get("gitea_url") and s.get("gitea_token"):
+        try:
+            with open(BOARD_PATH, encoding="utf-8") as f:
+                h = hashlib.md5(f.read().encode()).hexdigest()
+            hash_file = os.path.join(SERVER_DIR, ".board_sync_hash")
+            old = open(hash_file).read() if os.path.exists(hash_file) else ""
+            if h != old:
+                ok, msg = gitea_push_board(s)
+                if ok:
+                    with open(hash_file, "w") as f:
+                        f.write(h)
+                    log_event(agent_id, "[авто] доска отправлена в Gitea")
+        except Exception as e:
+            log_event(agent_id, f"[авто] ошибка синхронизации Gitea: {e}")
+
+
+def scheduler_loop():
+    while True:
+        try:
+            run_automation()
+        except Exception as e:
+            print("automation error:", e)
+        time.sleep(60)
+
+
+# --- settings endpoints ---------------------------------------------------------
+@app.route("/api/settings", methods=["GET"])
+def api_settings_get():
+    u, err, code = require_role("owner", "agent")
+    if err:
+        return err, code
+    s = get_settings()
+    if u["role"] != "owner":
+        s["gitea_token"] = "•••" if s.get("gitea_token") else ""
+    return jsonify({"settings": s})
+
+
+@app.route("/api/settings", methods=["PUT"])
+def api_settings_put():
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    if "faq_lines" in data:
+        faq = []
+        for line in data.get("faq_lines", []):
+            if "=>" in line:
+                kws, ans = line.split("=>", 1)
+                faq.append({"keywords": [k.strip() for k in kws.split(",") if k.strip()],
+                            "answer": ans.strip()})
+        data["faq"] = json.dumps(faq, ensure_ascii=False)
+        data.pop("faq_lines", None)
+    set_settings(data)
+    return jsonify({"ok": True, "settings": get_settings()})
+
+
+@app.route("/api/settings/gitea/test", methods=["POST"])
+def api_gitea_test():
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    s = get_settings()
+    url, token = s.get("gitea_url", "").strip(), s.get("gitea_token", "").strip()
+    if not (url and token):
+        return jsonify({"ok": False, "error": "заполните URL и токен"}), 400
+    try:
+        data = gitea_api(url, token, "GET", "/api/v1/version")
+        return jsonify({"ok": True, "version": data.get("version", "?")})
+    except urllib.error.HTTPError as e:
+        return jsonify({"ok": False, "error": f"HTTP {e.code}"}), 400
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
+
+@app.route("/api/settings/gitea/push", methods=["POST"])
+def api_gitea_push():
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    ok, msg = gitea_push_board()
+    if ok:
+        log_event(u["id"], "[авто] доска отправлена в Gitea вручную")
+        return jsonify({"ok": True})
+    return jsonify({"ok": False, "error": msg}), 400
+
+
+@app.route("/api/automation/log")
+def api_automation_log():
+    u, err, code = require_role("owner", "agent")
+    if err:
+        return err, code
+    rows = q("SELECT e.*, u.display author FROM events e LEFT JOIN users u ON u.id=e.user_id "
+             "WHERE e.body LIKE '[авто]%' ORDER BY e.id DESC LIMIT 50")
+    return jsonify({"events": rows})
+
+
+@app.route("/api/automation/run", methods=["POST"])
+def api_automation_run():
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    run_automation()
+    return jsonify({"ok": True})
+
+
+# --- static --------------------------------------------------------------------
+@app.route("/")
+def index():
+    return send_from_directory(SERVER_DIR, "index.html")
+
+
+if __name__ == "__main__":
+    init_db()
+    seed()
+    export_board()
+    threading.Thread(target=scheduler_loop, daemon=True).start()
+    app.run(host="0.0.0.0", port=8090, threaded=True)

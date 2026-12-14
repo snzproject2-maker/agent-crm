@@ -1,0 +1,540 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CRM «Второй мозг»</title>
+<style>
+:root{--bg:#f4f6f8;--panel:#fff;--border:#dfe4ea;--text:#17202c;--muted:#6b7889;
+--accent:#2563eb;--accent-soft:#e8effd;--green:#16a34a;--green-soft:#e7f6ec;
+--amber:#d97706;--amber-soft:#fdf3e3;--red:#dc2626;--red-soft:#fdeaea;--violet:#7c3aed;}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:14px}
+.app{display:grid;grid-template-columns:210px 1fr;min-height:100vh}
+.side{background:#101a2e;color:#c3cddd;padding:16px 10px;display:flex;flex-direction:column;gap:3px}
+.side .logo{color:#fff;font-weight:700;font-size:15px;padding:4px 10px 16px}
+.side a{display:block;padding:9px 12px;border-radius:8px;color:#c3cddd;text-decoration:none;cursor:pointer}
+.side a:hover{background:#1c2a44;color:#fff}
+.side a.active{background:var(--accent);color:#fff}
+.side .who{margin-top:auto;background:#1c2a44;border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.7}
+.side button{width:100%;margin-top:6px;border:none;border-radius:6px;padding:7px;background:#334;color:#fff;cursor:pointer}
+.main{padding:20px 24px;overflow:auto}
+.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
+.top h1{font-size:20px}
+button{font:inherit}
+.btn{border:none;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer;background:#fff;border:1px solid var(--border);color:var(--text)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.green{background:var(--green);border-color:var(--green);color:#fff}
+.btn.red{background:var(--red);border-color:var(--red);color:#fff}
+.btn.sm{padding:4px 10px;font-size:12px}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px}
+.card h3{font-size:12px;color:var(--muted);margin-bottom:6px}
+.card .big{font-size:24px;font-weight:700}
+.card .sub{font-size:12px;color:var(--muted)}
+.grid2{display:grid;grid-template-columns:1.5fr 1fr;gap:12px;margin-top:12px}
+table{width:100%;border-collapse:collapse}
+th,td{padding:9px 12px;text-align:left;border-bottom:1px solid var(--border);font-size:13px}
+th{color:var(--muted);background:#f2f5f9}
+.bar{height:7px;background:#e6ebf2;border-radius:4px;min-width:90px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent)}
+.pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600}
+.pill.blue{background:var(--accent-soft);color:var(--accent)}
+.pill.green{background:var(--green-soft);color:var(--green)}
+.pill.amber{background:var(--amber-soft);color:var(--amber)}
+.pill.red{background:var(--red-soft);color:var(--red)}
+.kanban{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.col{background:#e9edf3;border-radius:10px;padding:12px;min-height:380px}
+.col h2{font-size:13px;margin-bottom:10px}
+.tcard{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px}
+.tcard .t{font-weight:600;font-size:13px;cursor:pointer}
+.tcard .meta{font-size:12px;color:var(--muted);margin-top:5px}
+.tcard .acts{margin-top:7px;display:flex;gap:6px;flex-wrap:wrap}
+form.inline{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:#fff}
+.msg{background:var(--bg);border-radius:8px;padding:9px 11px;margin-bottom:7px;font-size:13px}
+.hidden{display:none!important}
+.login{max-width:360px;margin:12vh auto;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:26px}
+.login h1{font-size:18px;margin-bottom:14px}
+.login input{width:100%;margin-bottom:10px}
+.login .btn{width:100%}
+.modal{position:fixed;inset:0;background:rgba(15,23,42,.55);display:flex;align-items:center;justify-content:center;z-index:50}
+.modal .box{background:#fff;border-radius:12px;max-width:720px;width:92%;max-height:86vh;overflow:auto;padding:20px}
+.err{color:var(--red);font-size:12px;margin-top:6px}
+</style>
+</head>
+<body>
+<div id="loginWrap" class="login">
+  <h1>🧠 CRM «Второй мозг»</h1>
+  <input id="loginUser" placeholder="Логин" autocomplete="username">
+  <input id="loginPass" type="password" placeholder="Пароль" autocomplete="current-password">
+  <button class="btn primary" onclick="login()">Войти</button>
+  <div class="err" id="loginErr"></div>
+</div>
+
+<div id="app" class="app hidden">
+  <nav class="side">
+    <div class="logo">🧠 Второй мозг</div>
+    <a class="active" data-s="dashboard" onclick="show('dashboard')">📊 Дашборд</a>
+    <a data-s="board" onclick="show('board')">📋 Доска задач</a>
+    <a data-s="course" onclick="show('course')">📚 Курс</a>
+    <a data-s="questions" onclick="show('questions')">💬 Вопросы <span id="qBadge" style="background:var(--red);color:#fff;border-radius:999px;padding:0 7px;font-size:11px;margin-left:4px" class="hidden"></span></a>
+    <a data-s="users" onclick="show('users')">👥 Пользователи</a>
+    <a data-s="settings" onclick="show('settings')">⚙ Настройки</a>
+    <div class="who">
+      <b id="whoName"></b><br><span id="whoRole"></span>
+      <button onclick="logout()">Выйти</button>
+    </div>
+  </nav>
+  <main class="main">
+
+    <section id="scr-dashboard">
+      <div class="top"><h1>Дашборд</h1></div>
+      <div class="cards">
+        <div class="card"><h3>Активные задачи</h3><div class="big" id="m-active"></div><div class="sub">очередь + в работе</div></div>
+        <div class="card"><h3>На проверке</h3><div class="big" id="m-review"></div><div class="sub">ждёт агента</div></div>
+        <div class="card"><h3>Просрочено</h3><div class="big" style="color:var(--red)" id="m-overdue"></div><div class="sub">дедлайн прошёл</div></div>
+        <div class="card"><h3>Готово</h3><div class="big" style="color:var(--green)" id="m-done"></div><div class="sub">выполнено</div></div>
+      </div>
+      <div class="grid2">
+        <div class="card"><h3>Прогресс обучающихся</h3><table id="studTable"></table></div>
+        <div class="card"><h3>События</h3><div id="events"></div></div>
+      </div>
+    </section>
+
+    <section id="scr-board" class="hidden">
+      <div class="top"><h1>Доска задач</h1>
+        <button class="btn primary" id="newTaskBtn" onclick="openNewTask()">+ Новая задача</button>
+      </div>
+      <div class="kanban" id="kanban"></div>
+    </section>
+
+    <section id="scr-course" class="hidden">
+      <div class="top"><h1>Курс</h1>
+        <span id="courseStudent"></span>
+      </div>
+      <div id="courseList"></div>
+    </section>
+
+    <section id="scr-questions" class="hidden">
+      <div class="top"><h1>Вопросы</h1>
+        <button class="btn primary" id="newQBtn" onclick="openNewQuestion()">+ Задать вопрос</button>
+      </div>
+      <div class="grid2">
+        <div class="card" id="qList"></div>
+        <div class="card" id="qThread"><p style="color:var(--muted)">Выберите вопрос слева</p></div>
+      </div>
+    </section>
+
+    <section id="scr-users" class="hidden">
+      <div class="top"><h1>Пользователи</h1>
+        <button class="btn primary" onclick="openNewUser()">+ Добавить</button>
+      </div>
+      <div class="card"><table id="userTable"></table></div>
+    </section>
+
+    <section id="scr-settings" class="hidden">
+      <div class="top"><h1>Настройки: автоматизация и машины</h1></div>
+      <div class="grid2">
+        <div class="card">
+          <h3>Gitea — хаб на машине 3</h3>
+          <input id="stGiteaUrl" placeholder="URL, например http://192.168.8.50:3000" style="width:100%;margin:6px 0">
+          <input id="stGiteaToken" type="password" placeholder="Токен доступа" style="width:100%;margin-bottom:6px">
+          <input id="stGiteaRepo" placeholder="owner/repo" style="width:100%;margin-bottom:6px">
+          <input id="stGiteaBranch" placeholder="ветка (main)" style="width:100%;margin-bottom:8px">
+          <label><input type="checkbox" id="stAutoPush"> авто-push доски при изменениях (каждую минуту)</label>
+          <div style="margin-top:8px;display:flex;gap:8px">
+            <button class="btn" onclick="testGitea()">Проверить</button>
+            <button class="btn primary" onclick="pushGitea()">Отправить доску сейчас</button>
+          </div>
+          <h3 style="margin-top:14px">Рабочая станция — машина 2 (ЛИРА)</h3>
+          <input id="stWsHost" placeholder="хост/IP" style="width:100%;margin-bottom:6px">
+          <input id="stWsUser" placeholder="SSH-пользователь" style="width:100%">
+          <p class="sub">Реквизиты сохраняются; автоматическая связка появится после сборки машины.</p>
+        </div>
+        <div class="card">
+          <h3>Правила автоматизации (работают сами)</h3>
+          <label><input type="checkbox" id="stReminders"> напоминания о дедлайнах</label><br>
+          <label style="margin-left:20px">за сколько часов: <input id="stReminderHours" type="number" style="width:70px"></label><br>
+          <label><input type="checkbox" id="stOverdue"> помечать просроченные</label><br>
+          <label><input type="checkbox" id="stAutoApprove"> авто-приёмка «На проверке»</label><br>
+          <label style="margin-left:20px">через часов: <input id="stAutoApproveHours" type="number" style="width:70px"></label><br>
+          <label><input type="checkbox" id="stFaq"> автоответы на вопросы из FAQ</label>
+          <h3 style="margin-top:12px">FAQ — ключевые слова, ответ</h3>
+          <textarea id="stFaqLines" rows="6" style="width:100%" placeholder="сетка осей, оси => В САПФИР раздел «Сетка осей»…"></textarea>
+          <div style="margin-top:10px;display:flex;gap:8px">
+            <button class="btn primary" onclick="saveSettings()">Сохранить</button>
+            <button class="btn" onclick="runAuto()">Выполнить правила сейчас</button>
+          </div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <h3>Журнал автоматики — что система сделала сама</h3>
+        <div id="autoLog"></div>
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<!-- modal: task -->
+<div id="taskModal" class="modal hidden">
+  <div class="box" id="taskBox"></div>
+</div>
+
+<!-- modal: new task -->
+<div id="newTaskModal" class="modal hidden">
+  <div class="box">
+    <h2>Новая задача</h2>
+    <input id="ntTitle" placeholder="Заголовок" style="width:100%;margin:8px 0">
+    <textarea id="ntDesc" placeholder="Описание" rows="3" style="width:100%;margin-bottom:8px"></textarea>
+    <select id="ntStudent" style="margin-right:8px"></select>
+    <select id="ntModule" style="margin-right:8px">
+      <option value="00">модуль 00</option><option value="01">модуль 01</option>
+      <option value="02">модуль 02</option><option value="03">модуль 03</option>
+      <option value="04">модуль 04</option><option value="05">модуль 05</option>
+      <option value="06">модуль 06</option>
+    </select>
+    <input id="ntDue" type="date">
+    <div style="margin-top:10px;display:flex;gap:8px">
+      <button class="btn primary" onclick="createTask()">Создать</button>
+      <button class="btn" onclick="closeModal('newTaskModal')">Отмена</button>
+    </div>
+  </div>
+</div>
+
+<!-- modal: new question -->
+<div id="newQModal" class="modal hidden">
+  <div class="box">
+    <h2>Задать вопрос</h2>
+    <input id="nqTitle" placeholder="Тема вопроса" style="width:100%;margin:8px 0">
+    <div style="display:flex;gap:8px">
+      <button class="btn primary" onclick="createQuestion()">Отправить</button>
+      <button class="btn" onclick="closeModal('newQModal')">Отмена</button>
+    </div>
+  </div>
+</div>
+
+<!-- modal: new user -->
+<div id="newUserModal" class="modal hidden">
+  <div class="box">
+    <h2>Новый пользователь</h2>
+    <input id="nuLogin" placeholder="Логин" style="margin:8px 0">
+    <input id="nuName" placeholder="Имя (отображается)" style="margin-bottom:8px">
+    <input id="nuPass" type="password" placeholder="Пароль (от 6 символов)" style="margin-bottom:8px">
+    <select id="nuRole"><option value="student">Обучающийся</option><option value="agent">Агент</option></select>
+    <div style="margin-top:10px;display:flex;gap:8px">
+      <button class="btn primary" onclick="createUser()">Создать</button>
+      <button class="btn" onclick="closeModal('newUserModal')">Отмена</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let ME=null, TASKS=[], USERS=[], COURSE=[], QUESTIONS=[];
+const STATUS={queue:'Очередь',in_progress:'В работе',review:'На проверке',done:'Готово'};
+const api=(path,opts={})=>fetch('/api'+path,{headers:{'Content-Type':'application/json'},...opts})
+  .then(async r=>{const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j;});
+
+function login(){
+  api('/login',{method:'POST',body:JSON.stringify({username:document.getElementById('loginUser').value,password:document.getElementById('loginPass').value})})
+  .then(j=>{ME=j.user;enter();})
+  .catch(e=>document.getElementById('loginErr').textContent=e.message);
+}
+function logout(){api('/logout',{method:'POST'}).finally(()=>{ME=null;document.getElementById('app').classList.add('hidden');document.getElementById('loginWrap').classList.remove('hidden');});}
+function enter(){
+  document.getElementById('loginWrap').classList.add('hidden');
+  document.getElementById('app').classList.remove('hidden');
+  document.getElementById('whoName').textContent=ME.display;
+  document.getElementById('whoRole').textContent={owner:'Владелец',agent:'Агент/преподаватель',student:'Обучающийся'}[ME.role];
+  const canUsers=(ME.role==='owner'), canBoard=(ME.role!=='student')||true, canQuestions=(ME.role==='student');
+  document.querySelector('a[data-s="users"]').style.display=canUsers?'':'none';
+  document.querySelector('a[data-s="settings"]').style.display=(ME.role==='owner')?'':'none';
+  document.getElementById('newTaskBtn').style.display=(ME.role==='student')?'none':'';
+  document.getElementById('newQBtn').style.display=canQuestions?'':'none';
+  updateQBadge(0);
+  show('dashboard');
+}
+function updateQBadge(n){
+  const b=document.getElementById('qBadge');
+  b.classList.toggle('hidden',!n);
+  b.textContent=n;
+}
+function show(name){
+  document.querySelectorAll('.side a').forEach(a=>a.classList.toggle('active',a.dataset.s===name));
+  document.querySelectorAll('main section').forEach(s=>s.classList.add('hidden'));
+  document.getElementById('scr-'+name).classList.remove('hidden');
+  ({dashboard:loadDashboard,board:loadBoard,course:loadCourse,questions:loadQuestions,users:loadUsers,settings:loadSettings}[name])();
+}
+function loadDashboard(){
+  api('/dashboard').then(d=>{
+    document.getElementById('m-active').textContent=d.counts.queue+d.counts.in_progress;
+    document.getElementById('m-review').textContent=d.counts.review;
+    document.getElementById('m-overdue').textContent=d.overdue;
+    document.getElementById('m-done').textContent=d.counts.done;
+    document.getElementById('studTable').innerHTML=
+      '<tr><th>Обучающийся</th><th>Выполнено</th><th>Прогресс</th><th>На проверке</th></tr>'+
+      d.students.map(s=>`<tr><td>${s.display}</td><td>${s.done}/${s.total}</td>
+        <td><div class="bar"><i style="width:${s.progress}%"></i></div></td>
+        <td>${s.review}</td></tr>`).join('');
+    document.getElementById('events').innerHTML=d.events.map(e=>
+      `<div class="msg">${e.body} <span style="color:var(--muted)">— ${e.author||''} ${e.created}</span></div>`).join('')||'<p style="color:var(--muted)">пока пусто</p>';
+    updateQBadge(d.unread_questions);
+  }).catch(alertErr);
+}
+function loadBoard(){
+  api('/tasks').then(j=>{
+    TASKS=j.tasks;
+    const cols=['queue','in_progress','review','done'];
+    document.getElementById('kanban').innerHTML=cols.map(st=>{
+      const items=TASKS.filter(t=>t.status===st);
+      return `<div class="col"><h2>${STATUS[st]} (${items.length})</h2>`+
+        items.map(t=>cardHtml(t)).join('')+`</div>`;
+    }).join('');
+  }).catch(alertErr);
+}
+function cardHtml(t){
+  const acts=[];
+  if(t.status==='queue'&&ME.role!=='agent'&&ME.role!=='owner')acts.push(`<button class="btn sm primary" onclick="move(${t.id},'in_progress')">→ в работу</button>`);
+  if(ME.role!=='student'){
+    if(t.status==='queue')acts.push(`<button class="btn sm" onclick="move(${t.id},'in_progress')">→</button>`);
+    if(t.status==='in_progress')acts.push(`<button class="btn sm" onclick="move(${t.id},'review')">→ проверка</button>`);
+    if(t.status==='review')acts.push(`<button class="btn sm green" onclick="move(${t.id},'done')">✓ готово</button><button class="btn sm red" onclick="move(${t.id},'in_progress')">↩ доработка</button>`);
+  } else {
+    if(t.status==='in_progress')acts.push(`<button class="btn sm primary" onclick="move(${t.id},'review')">→ на проверку</button>`);
+  }
+  return `<div class="tcard"><div class="t" onclick="openTask(${t.id})">${t.title}</div>
+    <div class="meta">${t.assignee_name} · ${t.due||'без срока'} · модуль ${t.module}</div>
+    <div class="acts">${acts.join('')}</div></div>`;
+}
+function move(id,to){
+  api('/tasks/'+id+'/move',{method:'POST',body:JSON.stringify({to})})
+  .then(()=>{loadBoard();if(!document.getElementById('scr-dashboard').classList.contains('hidden'))loadDashboard();})
+  .catch(alertErr);
+}
+function openTask(id){
+  api('/tasks/'+id).then(j=>{
+    const t=j.task;
+    document.getElementById('taskBox').innerHTML=`
+      <h2>${t.title} <span class="pill amber">${STATUS[t.status]}</span></h2>
+      <p style="margin:8px 0;color:var(--muted)">${t.assignee.display} · ${t.due||'без срока'} · модуль ${t.module}</p>
+      <p>${t.description||''}</p>
+      <h3 style="margin:12px 0 6px">Комментарии</h3>
+      ${t.comments.map(c=>`<div class="msg"><b>${c.author}</b> (${c.role}): ${c.body}<br><span style="color:var(--muted);font-size:11px">${c.created}</span></div>`).join('')||'<p style="color:var(--muted)">комментариев нет</p>'}
+      <div style="display:flex;gap:8px;margin-top:10px">
+        <input id="tcBody" placeholder="Комментарий…" style="flex:1">
+        <button class="btn primary" onclick="comment(${t.id})">Отправить</button>
+      </div>
+      <div style="margin-top:12px"><button class="btn" onclick="closeModal('taskModal')">Закрыть</button></div>`;
+    openModal('taskModal');
+  }).catch(alertErr);
+}
+function comment(id){
+  const b=document.getElementById('tcBody').value;
+  api('/tasks/'+id+'/comments',{method:'POST',body:JSON.stringify({body:b})})
+  .then(()=>openTask(id)).catch(alertErr);
+}
+function openNewTask(){
+  if(!USERS.length)api('/users').then(j=>{USERS=j.users;fillNewTask();}).catch(alertErr);
+  else fillNewTask();
+}
+function fillNewTask(){
+  document.getElementById('ntStudent').innerHTML=USERS.filter(u=>u.role==='student').map(u=>`<option value="${u.id}">${u.display}</option>`).join('');
+  openModal('newTaskModal');
+}
+function createTask(){
+  const b={title:document.getElementById('ntTitle').value,description:document.getElementById('ntDesc').value,
+    assignee_id:+document.getElementById('ntStudent').value,module:document.getElementById('ntModule').value,
+    due:document.getElementById('ntDue').value};
+  api('/tasks',{method:'POST',body:JSON.stringify(b)}).then(()=>{closeModal('newTaskModal');loadBoard();}).catch(alertErr);
+}
+function loadCourse(){
+  const sel=document.getElementById('courseStudent');
+  const sid=(ME.role!=='student'&&sel.querySelector('select'))?('?student_id='+sel.querySelector('select').value):'';
+  api('/course'+sid).then(j=>{
+    COURSE=j.course;
+    if(ME.role!=='student'){
+      sel.innerHTML='Ученик: <select onchange="loadCourse()">'+j.students.map(s=>`<option value="${s.id}" ${s.id===j.view_id?'selected':''}>${s.display}</option>`).join('')+'</select>';
+    }
+    const stName={queue:['Очередь','amber'],in_progress:['В работе','blue'],review:['На проверке','amber'],done:['Пройдено','green']};
+    document.getElementById('courseList').innerHTML=j.course.map(m=>{
+      const pct=m.total?Math.round(m.done*100/m.total):0;
+      return `<div class="card" style="margin-bottom:10px">
+        <h3>Модуль ${m.module}. ${m.title}</h3>
+        <div class="bar"><i style="width:${pct}%"></i></div>
+        <div class="sub">пройдено уроков: ${m.done} из ${m.total} (${pct}%)</div>
+        ${m.lessons.map(l=>{
+          const st=l.status?`<span class="pill ${stName[l.status][1]}">${stName[l.status][0]}</span>`:'<span class="pill" style="background:#f1f4f8;color:var(--muted)">не назначен</span>';
+          const ttl=l.title.replace(/'/g,"\\'");
+          const btn=(ME.role!=='student'&&!l.task_id)?`<button class="btn sm" onclick="assignLesson(${j.view_id},'${m.module}','${l.num}','${ttl}')">назначить</button>`:(l.task_id?`<button class="btn sm" onclick="openTask(${l.task_id})">открыть</button>`:'');
+          return `<div style="display:flex;gap:8px;align-items:center;padding:4px 0;font-size:13px"><span style="flex:1">• ${l.title}</span>${st}${btn}</div>`;
+        }).join('')||'<p class="sub">уроки в разработке</p>'}
+      </div>`;
+    }).join('');
+  }).catch(alertErr);
+}
+function assignLesson(sid,module,num,title){
+  api('/course/assign',{method:'POST',body:JSON.stringify({student_id:sid,module,lesson_num:num,title})})
+  .then(loadCourse).catch(alertErr);
+}
+function loadUsers(){
+  api('/users').then(j=>{
+    USERS=j.users;
+    const roleName={owner:'Владелец',agent:'Агент',student:'Обучающийся'};
+    document.getElementById('userTable').innerHTML=
+      '<tr><th>Логин</th><th>Имя</th><th>Роль</th><th>Статус</th><th>Задачи</th>'+(ME.role==='owner'?'<th>Действия</th>':'')+'</tr>'+
+      j.users.map(u=>{
+        const isMe=u.id===ME.id;
+        const roleCell=ME.role==='owner'
+          ? `<select onchange="saveUser(${u.id},this.value)" ${isMe&&u.role==='owner'?'disabled':''}>
+               <option value="student" ${u.role==='student'?'selected':''}>Обучающийся</option>
+               <option value="agent" ${u.role==='agent'?'selected':''}>Агент</option>
+               <option value="owner" ${u.role==='owner'?'selected':''}>Владелец</option></select>`
+          : `<span class="pill ${u.role==='owner'?'red':u.role==='agent'?'blue':'green'}">${roleName[u.role]}</span>`;
+        const acts=ME.role==='owner'
+          ? `<button class="btn sm" onclick="resetPw(${u.id},'${u.username}')">пароль</button>
+             <button class="btn sm" onclick="toggleActive(${u.id})" ${isMe?'disabled':''}>${u.active?'отключить':'включить'}</button>
+             <button class="btn sm red" onclick="delUser(${u.id},'${u.username}')" ${isMe?'disabled':''}>удалить</button>`
+          : '';
+        return `<tr><td>${u.username}</td><td>${u.display}</td><td>${roleCell}</td>
+          <td><span class="pill ${u.active?'green':'red'}">${u.active?'активен':'отключён'}</span></td>
+          <td>${u.tasks_done}/${u.tasks_total}</td>${ME.role==='owner'?`<td>${acts}</td>`:''}</tr>`;
+      }).join('');
+  }).catch(alertErr);
+}
+function saveUser(id,role){
+  api('/users/'+id,{method:'PUT',body:JSON.stringify({role})}).then(loadUsers).catch(alertErr);
+}
+function resetPw(id,name){
+  const p=prompt('Новый пароль для '+name+' (от 6 символов):');
+  if(!p)return;
+  api('/users/'+id+'/password',{method:'POST',body:JSON.stringify({password:p})})
+  .then(()=>alert('Пароль обновлён')).catch(alertErr);
+}
+function toggleActive(id){
+  const u=USERS.find(x=>x.id===id);
+  api('/users/'+id+'/active',{method:'POST',body:JSON.stringify({active:!u.active})}).then(loadUsers).catch(alertErr);
+}
+function delUser(id,name){
+  if(!confirm('Удалить пользователя '+name+'?'))return;
+  api('/users/'+id,{method:'DELETE'}).then(loadUsers).catch(alertErr);
+}
+function openNewUser(){openModal('newUserModal');}
+function createUser(){
+  api('/users',{method:'POST',body:JSON.stringify({username:document.getElementById('nuLogin').value,
+    display:document.getElementById('nuName').value,password:document.getElementById('nuPass').value,
+    role:document.getElementById('nuRole').value})})
+  .then(()=>{closeModal('newUserModal');loadUsers();}).catch(alertErr);
+}
+function loadQuestions(){
+  api('/questions').then(j=>{
+    QUESTIONS=j.questions;
+    const st={opened:['открыт','amber'],answered:['отвечен','green'],closed:['закрыт','red']};
+    document.getElementById('qList').innerHTML=j.questions.map(q=>`
+      <div class="tcard"><div class="t" onclick="openQuestion(${q.id})">${q.title}</div>
+      <div class="meta">${q.student_name||'я'} · <span class="pill ${st[q.status][1]}">${st[q.status][0]}</span>
+      ${q.unread?`<span class="pill red">новое</span>`:''}</div></div>`).join('')
+      ||'<p style="color:var(--muted)">вопросов пока нет</p>';
+    updateQBadge(j.questions.filter(q=>q.unread).length);
+  }).catch(alertErr);
+}
+function openNewQuestion(){openModal('newQModal');}
+function createQuestion(){
+  api('/questions',{method:'POST',body:JSON.stringify({title:document.getElementById('nqTitle').value})})
+  .then(()=>{closeModal('newQModal');loadQuestions();}).catch(alertErr);
+}
+function openQuestion(id){
+  api('/questions/'+id+'/messages').then(j=>{
+    const q=j.question;
+    const st={opened:['открыт','amber'],answered:['отвечен','green'],closed:['закрыт','red']};
+    const closeBtn=(ME.role!=='student'&&q.status!=='closed')?`<button class="btn red" onclick="closeQuestion(${id})">Закрыть вопрос</button>`:'';
+    document.getElementById('qThread').innerHTML=`
+      <h3>${q.title} <span class="pill ${st[q.status][1]}">${st[q.status][0]}</span></h3>
+      <div style="margin:10px 0">${j.messages.map(m=>`<div class="msg"><b>${m.author}:</b> ${m.body}<br><span style="color:var(--muted);font-size:11px">${m.created}</span></div>`).join('')||'<p style="color:var(--muted)">сообщений нет</p>'}</div>
+      ${q.status!=='closed'?`<div style="display:flex;gap:8px"><input id="qmBody" placeholder="Сообщение…" style="flex:1">
+      <button class="btn primary" onclick="reply(${id})">Отправить</button></div>`:`<p class="sub">Вопрос закрыт. Новое сообщение ученика откроет его снова.</p>`}
+      <div style="margin-top:10px">${closeBtn}</div>`;
+    loadQuestions();
+  }).catch(alertErr);
+}
+function closeQuestion(id){
+  api('/questions/'+id+'/close',{method:'POST'}).then(()=>{openQuestion(id);}).catch(alertErr);
+}
+function reply(id){
+  api('/questions/'+id+'/messages',{method:'POST',body:JSON.stringify({body:document.getElementById('qmBody').value})})
+  .then(()=>{openQuestion(id);loadQuestions();}).catch(alertErr);
+}
+function openModal(id){document.getElementById(id).classList.remove('hidden');}
+function closeModal(id){document.getElementById(id).classList.add('hidden');}
+function alertErr(e){alert(e.message);}
+function loadSettings(){
+  api('/settings').then(j=>{
+    const s=j.settings;
+    document.getElementById('stGiteaUrl').value=s.gitea_url||'';
+    document.getElementById('stGiteaToken').value=s.gitea_token||'';
+    document.getElementById('stGiteaRepo').value=s.gitea_repo||'';
+    document.getElementById('stGiteaBranch').value=s.gitea_branch||'main';
+    document.getElementById('stAutoPush').checked=s.gitea_auto_push==='1';
+    document.getElementById('stReminders').checked=s.reminders_enabled==='1';
+    document.getElementById('stReminderHours').value=s.reminder_hours||'24';
+    document.getElementById('stOverdue').checked=s.overdue_flag_enabled==='1';
+    document.getElementById('stAutoApprove').checked=s.auto_approve_enabled==='1';
+    document.getElementById('stAutoApproveHours').value=s.auto_approve_hours||'48';
+    document.getElementById('stFaq').checked=s.faq_enabled==='1';
+    document.getElementById('stWsHost').value=s.ws_host||'';
+    document.getElementById('stWsUser').value=s.ws_ssh_user||'';
+    let faq=[]; try{faq=JSON.parse(s.faq||'[]')}catch(e){}
+    document.getElementById('stFaqLines').value=faq.map(f=>(f.keywords||[]).join(', ')+' => '+f.answer).join('\n');
+    loadAutoLog();
+  }).catch(alertErr);
+}
+function saveSettings(){
+  const body={
+    gitea_url:document.getElementById('stGiteaUrl').value.trim(),
+    gitea_token:document.getElementById('stGiteaToken').value.trim(),
+    gitea_repo:document.getElementById('stGiteaRepo').value.trim(),
+    gitea_branch:document.getElementById('stGiteaBranch').value.trim()||'main',
+    gitea_auto_push:document.getElementById('stAutoPush').checked?'1':'0',
+    reminders_enabled:document.getElementById('stReminders').checked?'1':'0',
+    reminder_hours:document.getElementById('stReminderHours').value||'24',
+    overdue_flag_enabled:document.getElementById('stOverdue').checked?'1':'0',
+    auto_approve_enabled:document.getElementById('stAutoApprove').checked?'1':'0',
+    auto_approve_hours:document.getElementById('stAutoApproveHours').value||'48',
+    faq_enabled:document.getElementById('stFaq').checked?'1':'0',
+    ws_host:document.getElementById('stWsHost').value.trim(),
+    ws_ssh_user:document.getElementById('stWsUser').value.trim(),
+    faq_lines:document.getElementById('stFaqLines').value.split('\n').map(l=>l.trim()).filter(l=>l)
+  };
+  api('/settings',{method:'PUT',body:JSON.stringify(body)}).then(()=>{loadSettings();}).catch(alertErr);
+}
+function saveGiteaFields(){
+  return api('/settings',{method:'PUT',body:JSON.stringify({
+    gitea_url:document.getElementById('stGiteaUrl').value.trim(),
+    gitea_token:document.getElementById('stGiteaToken').value.trim(),
+    gitea_repo:document.getElementById('stGiteaRepo').value.trim(),
+    gitea_branch:document.getElementById('stGiteaBranch').value.trim()||'main'})});
+}
+function testGitea(){
+  saveGiteaFields().then(()=>api('/settings/gitea/test',{method:'POST'}))
+  .then(j=>alert('Gitea доступен, версия: '+j.version)).catch(alertErr);
+}
+function pushGitea(){
+  saveGiteaFields().then(()=>api('/settings/gitea/push',{method:'POST'}))
+  .then(()=>{alert('Доска отправлена в Gitea');loadAutoLog();}).catch(alertErr);
+}
+function runAuto(){
+  api('/automation/run',{method:'POST'}).then(()=>{loadAutoLog();}).catch(alertErr);
+}
+function loadAutoLog(){
+  api('/automation/log').then(j=>{
+    document.getElementById('autoLog').innerHTML=j.events.map(e=>
+      `<div class="msg">${e.body} <span style="color:var(--muted)">— ${e.created}</span></div>`).join('')
+      ||'<p style="color:var(--muted)">журнал пуст. Правила выполняются автоматически каждую минуту.</p>';
+  }).catch(alertErr);
+}
+document.getElementById('courseStudent')&&(document.getElementById('courseStudent').outerHTML='<span id="courseStudent"></span>');
+document.getElementById('courseStudent').innerHTML='';
+api('/me').then(j=>{if(j.user){ME=j.user;enter();}}).catch(()=>{});
+</script>
+</body>
+</html>

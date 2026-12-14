@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+build/
+*.log
+*.sqlite
+*.db
+__pycache__/
+.DS_Store
+
+# crm server
+crm/server/secret.key
+crm/server/.board_sync_hash
+crm/server/crm.db-*

@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CRM «Второй мозг» — макет</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --panel:#ffffff; --border:#e3e6ea; --text:#1a202c;
+    --muted:#7a8699; --accent:#2563eb; --accent-soft:#e8effd;
+    --green:#16a34a; --green-soft:#e7f6ec; --amber:#d97706; --amber-soft:#fdf3e3;
+    --red:#dc2626; --red-soft:#fdeaea; --violet:#7c3aed; --radius:10px;
+  }
+  *{box-sizing:border-box; margin:0; padding:0;}
+  body{font-family:'Segoe UI',system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); font-size:14px;}
+  .app{display:grid; grid-template-columns:220px 1fr; min-height:100vh;}
+  /* sidebar */
+  .side{background:#0f172a; color:#cbd5e1; padding:18px 12px; display:flex; flex-direction:column; gap:4px;}
+  .side .logo{font-size:15px; font-weight:700; color:#fff; padding:6px 10px 18px;}
+  .side .logo span{color:#818cf8;}
+  .side a{display:block; padding:9px 12px; border-radius:8px; color:#cbd5e1; text-decoration:none; cursor:pointer;}
+  .side a:hover{background:#1e293b; color:#fff;}
+  .side a.active{background:#2563eb; color:#fff;}
+  .side .rolebox{margin-top:auto; background:#1e293b; border-radius:8px; padding:10px 12px; font-size:12px;}
+  .side select{width:100%; margin-top:6px; background:#0f172a; color:#fff; border:1px solid #334155; border-radius:6px; padding:6px;}
+  /* main */
+  .main{padding:22px 26px; overflow:auto;}
+  .topbar{display:flex; justify-content:space-between; align-items:center; margin-bottom:18px;}
+  .topbar h1{font-size:20px;}
+  .avatar{width:34px; height:34px; border-radius:50%; background:var(--accent); color:#fff; display:flex; align-items:center; justify-content:center; font-weight:700;}
+  /* cards */
+  .grid{display:grid; gap:14px;}
+  .cards{grid-template-columns:repeat(4,1fr);}
+  .card{background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); padding:16px;}
+  .card h3{font-size:13px; color:var(--muted); font-weight:600; margin-bottom:6px;}
+  .card .big{font-size:26px; font-weight:700;}
+  .card .sub{font-size:12px; color:var(--muted);}
+  .two{grid-template-columns:1.6fr 1fr;}
+  table{width:100%; border-collapse:collapse; background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); overflow:hidden;}
+  th,td{padding:10px 14px; text-align:left; border-bottom:1px solid var(--border); font-size:13px;}
+  th{background:#f1f4f8; color:var(--muted); font-weight:600;}
+  tr:last-child td{border-bottom:none;}
+  .bar{height:8px; border-radius:4px; background:#e8ecf2; overflow:hidden; min-width:110px;}
+  .bar i{display:block; height:100%; background:var(--accent); border-radius:4px;}
+  .pill{display:inline-block; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600;}
+  .pill.blue{background:var(--accent-soft); color:var(--accent);}
+  .pill.green{background:var(--green-soft); color:var(--green);}
+  .pill.amber{background:var(--amber-soft); color:var(--amber);}
+  .pill.red{background:var(--red-soft); color:var(--red);}
+  .pill.violet{background:#f1ebfd; color:var(--violet);}
+  /* kanban */
+  .kanban{display:grid; grid-template-columns:repeat(4,1fr); gap:14px;}
+  .col{background:#eef1f5; border-radius:var(--radius); padding:12px; min-height:420px;}
+  .col h2{font-size:14px; margin-bottom:10px; display:flex; justify-content:space-between;}
+  .col .count{background:#d8dee8; border-radius:999px; padding:1px 9px; font-size:12px;}
+  .kcard{background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:11px 12px; margin-bottom:9px; cursor:pointer;}
+  .kcard .t{font-weight:600; font-size:13px;}
+  .kcard .meta{font-size:12px; color:var(--muted); margin-top:6px; display:flex; gap:8px; align-items:center;}
+  .add{border:1.5px dashed #b9c2d0; color:var(--muted); text-align:center; padding:9px; border-radius:8px; cursor:pointer;}
+  /* task detail */
+  .detail{display:grid; grid-template-columns:1.6fr 1fr; gap:14px;}
+  .checklist li{list-style:none; padding:6px 0; font-size:13px;}
+  .checklist input{margin-right:8px;}
+  .msg{background:var(--bg); border-radius:8px; padding:10px 12px; margin-bottom:8px; font-size:13px;}
+  .msg b{color:var(--accent);}
+  .btn{border:none; border-radius:8px; padding:9px 16px; font-weight:600; cursor:pointer; font-size:13px;}
+  .btn.primary{background:var(--accent); color:#fff;}
+  .btn.ghost{background:#fff; border:1px solid var(--border); color:var(--text);}
+  .btn.green{background:var(--green); color:#fff;}
+  .btn.red{background:var(--red); color:#fff;}
+  .toolbar{display:flex; gap:8px; margin-bottom:14px; flex-wrap:wrap;}
+  /* chat */
+  .chat{display:grid; grid-template-columns:280px 1fr; gap:14px;}
+  .ticket{border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:8px; background:var(--panel); cursor:pointer;}
+  .bubble{max-width:70%; border-radius:12px; padding:9px 13px; margin-bottom:8px; font-size:13px;}
+  .bubble.me{margin-left:auto; background:var(--accent); color:#fff;}
+  .bubble.other{background:var(--panel); border:1px solid var(--border);}
+  .inputline{display:flex; gap:8px; margin-top:10px;}
+  .inputline input{flex:1; padding:10px; border:1px solid var(--border); border-radius:8px;}
+  .hidden{display:none;}
+  .note{font-size:12px; color:var(--muted); margin-top:12px;}
+</style>
+</head>
+<body>
+<div class="app">
+  <nav class="side">
+    <div class="logo">🧠 Второй <span>мозг</span></div>
+    <a class="active" data-screen="dashboard">📊 Дашборд</a>
+    <a data-screen="kanban">📋 Доска задач</a>
+    <a data-screen="task">🗂 Карточка задачи</a>
+    <a data-screen="course">📚 Курс</a>
+    <a data-screen="review">✅ Проверка задания</a>
+    <a data-screen="chat">💬 Вопросы</a>
+    <a data-screen="users">👥 Пользователи</a>
+    <div class="rolebox">
+      Роль (для просмотра):
+      <select id="role">
+        <option value="owner">Владелец</option>
+        <option value="agent">Агент / преподаватель</option>
+        <option value="student">Обучающийся</option>
+      </select>
+      <div class="note" id="rolehint">Владелец видит всё и управляет ролями.</div>
+    </div>
+  </nav>
+
+  <main class="main">
+
+    <!-- DASHBOARD -->
+    <section id="screen-dashboard">
+      <div class="topbar"><h1>Дашборд</h1><div class="avatar">В</div></div>
+      <div class="grid cards">
+        <div class="card"><h3>Активные задачи</h3><div class="big">12</div><div class="sub">+2 за неделю</div></div>
+        <div class="card"><h3>На проверке</h3><div class="big">4</div><div class="sub">ждёт агента</div></div>
+        <div class="card"><h3>Просрочено</h3><div class="big" style="color:var(--red)">1</div><div class="sub">дедлайн: вчера</div></div>
+        <div class="card"><h3>Прогресс курса</h3><div class="big">45%</div><div class="sub">модуль 02 из 06</div></div>
+      </div>
+      <div class="grid two" style="margin-top:14px">
+        <div class="card">
+          <h3>Прогресс обучающихся</h3>
+          <table>
+            <tr><th>Обучающийся</th><th>Модуль</th><th>Прогресс</th><th>Статус</th></tr>
+            <tr><td>👤 Ученик 1</td><td>02. LIRA-CAD</td><td><div class="bar"><i style="width:45%"></i></div></td><td><span class="pill blue">в работе</span></td></tr>
+            <tr><td>👤 Ученик 2</td><td>01. Сопромат</td><td><div class="bar"><i style="width:20%"></i></div></td><td><span class="pill amber">отстаёт</span></td></tr>
+            <tr><td>👤 Ученик 3</td><td>00. Введение</td><td><div class="bar"><i style="width:70%"></i></div></td><td><span class="pill green">хороший темп</span></td></tr>
+          </table>
+        </div>
+        <div class="card">
+          <h3>Последние события</h3>
+          <div class="msg"><b>Агент</b> проверил задание 00-01 → <span class="pill green">принято</span></div>
+          <div class="msg"><b>Ученик 1</b> передвинул 00-03 на «На проверке»</div>
+          <div class="msg"><b>Агент</b> добавил задачу «Разобрать балочную схему»</div>
+          <div class="msg"><b>Ученик 2</b> задал вопрос по сетке осей</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- KANBAN -->
+    <section id="screen-kanban" class="hidden">
+      <div class="topbar"><h1>Доска задач</h1><div class="avatar">В</div></div>
+      <div class="toolbar">
+        <button class="btn ghost">Все ученики ▾</button>
+        <button class="btn ghost">Все модули ▾</button>
+        <button class="btn primary">+ Новая задача</button>
+      </div>
+      <div class="kanban">
+        <div class="col"><h2>Очередь <span class="count">5</span></h2>
+          <div class="kcard"><div class="t">00-03. Настроить Obsidian Git</div><div class="meta">📅 22 дек · <span class="pill blue">модуль 00</span></div></div>
+          <div class="kcard"><div class="t">01-01. Балка на двух опорах</div><div class="meta">📅 25 дек · <span class="pill violet">модуль 01</span></div></div>
+          <div class="kcard"><div class="t">01-02. Ферма: усилия в стержнях</div><div class="meta">📅 28 дек · <span class="pill violet">модуль 01</span></div></div>
+          <div class="add">+ Добавить задачу</div>
+        </div>
+        <div class="col"><h2>В работе <span class="count">3</span></h2>
+          <div class="kcard"><div class="t">00-02. Три машины: что где</div><div class="meta">👤 Ученик 1 · 📅 21 дек</div></div>
+          <div class="kcard"><div class="t">01-01. Построить раму</div><div class="meta">👤 Ученик 2 · 📅 26 дек</div></div>
+        </div>
+        <div class="col"><h2>На проверке <span class="count">4</span></h2>
+          <div class="kcard"><div class="t">00-01. Конспект «Зачем ЛИРА»</div><div class="meta">👤 Ученик 1 · ждёт агента</div></div>
+          <div class="kcard"><div class="t">00-03. Первый push в git</div><div class="meta">👤 Ученик 3 · ждёт агента</div></div>
+        </div>
+        <div class="col"><h2>Готово <span class="count">7</span></h2>
+          <div class="kcard"><div class="t">00-00. Начало курса</div><div class="meta">✓ 18 дек · <span class="pill green">принято</span></div></div>
+          <div class="kcard"><div class="t">00-01. Прочитать введение</div><div class="meta">✓ 19 дек · <span class="pill green">принято</span></div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TASK CARD -->
+    <section id="screen-task" class="hidden">
+      <div class="topbar"><h1>🗂 00-03. Настроить Obsidian Git</h1><div class="avatar">В</div></div>
+      <div class="detail">
+        <div class="card">
+          <span class="pill amber">На проверке</span>
+          <h3 style="margin-top:12px">Описание</h3>
+          <p style="font-size:13px; line-height:1.6">Установить плагин Obsidian Git, привязать vault к репозиторию Gitea и сделать первый push с конспектом урока 00-01.</p>
+          <h3 style="margin-top:12px">Чек-лист</h3>
+          <ul class="checklist">
+            <li><input type="checkbox" checked> Obsidian установлен</li>
+            <li><input type="checkbox" checked> плагин Obsidian Git включён</li>
+            <li><input type="checkbox"> vault клонирован из Gitea</li>
+            <li><input type="checkbox"> первый push выполнен</li>
+          </ul>
+          <h3 style="margin-top:12px">Вложения</h3>
+          <p class="sub">📎 screenshot-obsidian.png (ещё не приложен)</p>
+          <h3 style="margin-top:12px">Комментарии</h3>
+          <div class="msg"><b>Ученик 1:</b> «Плагин включил, но push падает с ошибкой аутентификации — что делать?»</div>
+          <div class="msg"><b>Агент:</b> «Проверь: в Gitea создан токен доступа и вставлен в настройки плагина (вкладка Authentication).»</div>
+          <div class="inputline"><input placeholder="Написать комментарий…"><button class="btn primary">Отправить</button></div>
+        </div>
+        <div class="card">
+          <h3>Действия агента</h3>
+          <div style="display:flex; flex-direction:column; gap:8px; margin-top:10px">
+            <button class="btn green">✓ Принять</button>
+            <button class="btn red">↩ На доработку</button>
+            <button class="btn ghost">↪ Вернуть в «В работе»</button>
+          </div>
+          <h3 style="margin-top:16px">Свойства</h3>
+          <p class="sub" style="line-height:2">Исполнитель: Ученик 1<br>Дедлайн: 22 дек 2026<br>Модуль: 00. Введение<br>Создал: Агент, 16 дек</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- COURSE -->
+    <section id="screen-course" class="hidden">
+      <div class="topbar"><h1>Курс</h1><div class="avatar">В</div></div>
+      <div class="grid">
+        <div class="card"><h3>00. Введение</h3><div class="bar"><i style="width:100%"></i></div><p class="sub">3/3 уроков</p></div>
+        <div class="card"><h3>01. Строительная механика</h3><div class="bar"><i style="width:20%"></i></div><p class="sub">1/5 уроков</p></div>
+        <div class="card"><h3>02. LIRA-CAD: моделирование</h3><div class="bar"><i style="width:0%"></i></div><p class="sub">0/8 уроков</p></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <h3>Модуль 00. Введение</h3>
+        <table>
+          <tr><th>Урок</th><th>Статус</th><th>Дедлайн</th></tr>
+          <tr><td>00-01. Зачем архитектору-конструктору ЛИРА</td><td><span class="pill green">✓ пройдено</span></td><td>20 дек</td></tr>
+          <tr><td>00-02. Три машины: что где находится</td><td><span class="pill blue">в работе</span></td><td>21 дек</td></tr>
+          <tr><td>00-03. Obsidian и git: конспекты и синхронизация</td><td><span class="pill amber">в очереди</span></td><td>22 дек</td></tr>
+        </table>
+      </div>
+    </section>
+
+    <!-- REVIEW -->
+    <section id="screen-review" class="hidden">
+      <div class="topbar"><h1>Проверка задания: 00-01</h1><div class="avatar">А</div></div>
+      <div class="detail">
+        <div class="card">
+          <h3>Конспект ученика (фрагмент)</h3>
+          <p style="font-size:13px; line-height:1.7; margin-top:8px">«ЛИРА — это комплекс для расчёта строительных конструкций. САПФИР (теперь LIRA-CAD) строит модель здания: оси, этажи, стены, плиты. Затем модель передаётся в LIRA-FEM, где считаются нагрузки, армирование и подбираются сечения. Рабочий процесс: модель → расчёт → результаты → чертежи…»</p>
+          <p class="sub" style="margin-top:8px">📎 конспект-00-01.md · 📎 скриншот модели.png</p>
+        </div>
+        <div class="card">
+          <h3>Критерии приёмки</h3>
+          <ul class="checklist">
+            <li><input type="checkbox" checked> конспект написан своими словами</li>
+            <li><input type="checkbox" checked> описан путь «модель → расчёт»</li>
+            <li><input type="checkbox"> скриншот приложен</li>
+          </ul>
+          <h3 style="margin-top:14px">Комментарий</h3>
+          <textarea rows="4" style="width:100%; border:1px solid var(--border); border-radius:8px; padding:10px; font-family:inherit"></textarea>
+          <div style="display:flex; gap:8px; margin-top:10px">
+            <button class="btn green">✓ Принято</button>
+            <button class="btn red">↩ На доработку</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CHAT -->
+    <section id="screen-chat" class="hidden">
+      <div class="topbar"><h1>Вопросы</h1><div class="avatar">В</div></div>
+      <div class="chat">
+        <div>
+          <div class="ticket"><b>Сетка осей в САПФИР</b><br><span class="sub">Ученик 2 · <span class="pill amber">открыт</span></span></div>
+          <div class="ticket"><b>Push падает с ошибкой</b><br><span class="sub">Ученик 1 · <span class="pill green">отвечен</span></span></div>
+          <div class="ticket"><b>Как задать шарнир?</b><br><span class="sub">Ученик 3 · <span class="pill green">отвечен</span></span></div>
+        </div>
+        <div class="card">
+          <h3>Тема: Push падает с ошибкой</h3>
+          <div style="margin-top:12px">
+            <div class="bubble other"><b>Ученик 1:</b> Плагин включил, но push падает с ошибкой аутентификации — что делать?</div>
+            <div class="bubble me"><b>Агент:</b> Проверь: в Gitea создан токен доступа (Settings → Applications → Generate token) и вставлен в настройки плагина Obsidian Git.</div>
+            <div class="bubble other"><b>Ученик 1:</b> Спасибо, заработало! Push прошёл.</div>
+          </div>
+          <div class="inputline"><input placeholder="Ответить…"><button class="btn primary">Отправить</button></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- USERS -->
+    <section id="screen-users" class="hidden">
+      <div class="topbar"><h1>Пользователи</h1><div class="avatar">В</div></div>
+      <div class="toolbar"><button class="btn primary">+ Пригласить пользователя</button></div>
+      <div class="card">
+        <table>
+          <tr><th>Пользователь</th><th>Роль</th><th>Группа</th><th>Доступ</th></tr>
+          <tr><td>👤 Владелец</td><td><select><option>Владелец</option></select></td><td>—</td><td><span class="pill red">полный</span></td></tr>
+          <tr><td>🤖 Агент</td><td><select><option>Агент / преподаватель</option></select></td><td>все группы</td><td><span class="pill blue">уроки, задачи, проверка</span></td></tr>
+          <tr><td>👤 Ученик 1</td><td><select><option>Обучающийся</option></select></td><td>группа 1</td><td><span class="pill green">свои задачи и уроки</span></td></tr>
+          <tr><td>👤 Ученик 2</td><td><select><option>Обучающийся</option></select></td><td>группа 1</td><td><span class="pill green">свои задачи и уроки</span></td></tr>
+          <tr><td>👤 Ученик 3</td><td><select><option>Обучающийся</option></select></td><td>группа 1</td><td><span class="pill green">свои задачи и уроки</span></td></tr>
+        </table>
+        <p class="note">Экран доступен только роли «Владелец». Рост: добавляем учеников, группы и роль «Ассистент» без изменения схемы.</p>
+      </div>
+    </section>
+
+  </main>
+</div>
+<script>
+  const links=document.querySelectorAll('.side a');
+  const screens={dashboard:'screen-dashboard',kanban:'screen-kanban',task:'screen-task',course:'screen-course',review:'screen-review',chat:'screen-chat',users:'screen-users'};
+  links.forEach(a=>a.addEventListener('click',()=>{
+    links.forEach(x=>x.classList.remove('active')); a.classList.add('active');
+    Object.values(screens).forEach(id=>document.getElementById(id).classList.add('hidden'));
+    document.getElementById(screens[a.dataset.screen]).classList.remove('hidden');
+    applyRole();
+  }));
+  const role=document.getElementById('role');
+  const hints={
+    owner:'Владелец видит всё и управляет ролями.',
+    agent:'Агент видит свои группы: доски, проверку, уроки. Нет экрана «Пользователи».',
+    student:'Обучающийся видит свои задачи, курс и вопросы. Нет «Пользователей» и проверки.'
+  };
+  function applyRole(){
+    document.getElementById('rolehint').textContent=hints[role.value];
+    const isOwner=role.value==='owner';
+    const isStudent=role.value==='student';
+    document.querySelector('a[data-screen="users"]').style.display=isOwner?'block':'none';
+    document.querySelector('a[data-screen="review"]').style.display=isStudent?'none':'block';
+  }
+  role.addEventListener('change',applyRole);
+  applyRole();
+</script>
+</body>
+</html>
