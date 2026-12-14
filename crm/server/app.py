@@ -708,6 +708,15 @@ DEFAULT_SETTINGS = {
     "m3_auth": "password",
     "m3_password": "",
     "m3_key": "",
+    "vm_profiles": json.dumps([
+        {"name": "lira", "label": "ЛИРА: Windows максимум",
+         "memory": 40960, "cpus": 10, "desc": "40 ГБ / 10 vCPU — расчёты комплексов, AutoCAD"},
+        {"name": "balanced", "label": "Сбалансированный",
+         "memory": 32768, "cpus": 8, "desc": "32 ГБ / 8 vCPU — ЛИРА + Mint с запасом"},
+        {"name": "agent3d", "label": "Агент/3D: Mint максимум",
+         "memory": 16384, "cpus": 4, "desc": "16 ГБ / 4 vCPU в Windows — остальное Mint: Blender/NVIDIA, локальная LLM"},
+    ], ensure_ascii=False),
+    "vm_current": "lira",
     "sync_interval_min": "5",
 }
 
@@ -914,6 +923,104 @@ def api_ssh_exec():
         return jsonify({"ok": True, "output": res})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 400
+
+
+# --- VM resource profiles -------------------------------------------------------
+def vm_remote_run(commands):
+    """Выполнить команды на хосте ВМ (машина 2) через SSH из настроек."""
+    client = ssh_connect(ssh_target("ws"))
+    outputs = []
+    for cmd in commands:
+        _, out, err = client.exec_command(cmd, timeout=120)
+        outputs.append((out.read().decode(errors="replace").strip(),
+                        err.read().decode(errors="replace").strip()))
+    client.close()
+    return outputs
+
+
+def vm_state():
+    try:
+        outs = vm_remote_run(['VBoxManage showvminfo windows-lira | grep "^State"'])
+        return outs[0][0] or "неизвестно"
+    except Exception as e:
+        return f"ошибка: {e}"
+
+
+@app.route("/api/vm", methods=["GET"])
+def api_vm_get():
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    s = get_settings()
+    try:
+        profiles = json.loads(s.get("vm_profiles") or "[]")
+    except Exception:
+        profiles = []
+    return jsonify({"state": vm_state(), "profiles": profiles,
+                    "current": s.get("vm_current", "lira")})
+
+
+@app.route("/api/vm/apply", methods=["POST"])
+def api_vm_apply():
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    name = data.get("profile", "")
+    s = get_settings()
+    try:
+        profiles = json.loads(s.get("vm_profiles") or "[]")
+    except Exception:
+        profiles = []
+    profile = next((p for p in profiles if p.get("name") == name), None)
+    if not profile:
+        return jsonify({"error": "профиль не найден"}), 400
+    try:
+        # 1. Сохранить состояние, если ВМ работает
+        st = vm_state()
+        if "running" in st:
+            vm_remote_run(["VBoxManage controlvm windows-lira savestate"])
+            import time as _t
+            for _ in range(12):
+                _t.sleep(5)
+                if "running" not in vm_state():
+                    break
+        # 2. Применить ресурсы
+        vm_remote_run([
+            f"VBoxManage modifyvm windows-lira --memory {int(profile['memory'])} --cpus {int(profile['cpus'])}"
+        ])
+        # 3. Запустить ВМ (GUI на экране хоста, если доступен)
+        vm_remote_run([
+            "nohup env DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority "
+            "VBoxManage startvm windows-lira --type gui >/dev/null 2>&1 &"
+        ])
+    except Exception as e:
+        return jsonify({"error": f"SSH к хосту ВМ: {e}"}), 400
+    set_settings({"vm_current": name})
+    log_event(u["id"], f"[авто] профиль ВМ переключён: {name} "
+                       f"({profile['memory']} МБ / {profile['cpus']} vCPU)")
+    return jsonify({"ok": True, "state": vm_state()})
+
+
+@app.route("/api/vm/action", methods=["POST"])
+def api_vm_action():
+    u, err, code = require_role("owner")
+    if err:
+        return err, code
+    action = (request.get_json(silent=True) or {}).get("action", "")
+    cmd = {
+        "start": "VBoxManage startvm windows-lira --type headless",
+        "stop": "VBoxManage controlvm windows-lira acpipowerbutton",
+        "save": "VBoxManage controlvm windows-lira savestate",
+    }.get(action)
+    if not cmd:
+        return jsonify({"error": "неизвестное действие"}), 400
+    try:
+        outs = vm_remote_run([cmd])
+        log_event(u["id"], f"[авто] ВМ: {action}")
+        return jsonify({"ok": True, "output": outs[0][0] or outs[0][1]})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
 
 
 # --- settings endpoints ---------------------------------------------------------

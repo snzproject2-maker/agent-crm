@@ -196,6 +196,16 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
         </div>
       </div>
       <div class="card" style="margin-top:12px">
+        <h3>Режимы ресурсов Windows-ВМ (переключение в один клик)</h3>
+        <p class="sub" id="vmStateLine">состояние ВМ: …</p>
+        <div id="vmProfiles"></div>
+        <div style="margin-top:8px;display:flex;gap:8px">
+          <button class="btn primary" onclick="applyVmProfile()">Применить выбранный режим</button>
+          <button class="btn" onclick="loadVmInfo()">Обновить</button>
+        </div>
+        <p class="sub">При переключении ВМ сохранит состояние, поменяет RAM/CPU и перезапустится (окно появится на экране ноутбука).</p>
+      </div>
+      <div class="card" style="margin-top:12px">
         <h3>Журнал автоматики — что система сделала сама</h3>
         <div id="autoLog"></div>
       </div>
@@ -523,6 +533,7 @@ function loadSettings(){
     let faq=[]; try{faq=JSON.parse(s.faq||'[]')}catch(e){}
     document.getElementById('stFaqLines').value=faq.map(f=>(f.keywords||[]).join(', ')+' => '+f.answer).join('\n');
     loadAutoLog();
+    loadVmInfo();
   }).catch(alertErr);
 }
 function saveSettings(){
@@ -601,6 +612,23 @@ function loadAutoLog(){
       `<div class="msg">${e.body} <span style="color:var(--muted)">— ${e.created}</span></div>`).join('')
       ||'<p style="color:var(--muted)">журнал пуст. Правила выполняются автоматически каждую минуту.</p>';
   }).catch(alertErr);
+}
+function loadVmInfo(){
+  api('/vm').then(j=>{
+    document.getElementById('vmStateLine').textContent='состояние ВМ: '+j.state;
+    document.getElementById('vmProfiles').innerHTML=j.profiles.map(p=>`
+      <label style="display:block;padding:4px 0">
+        <input type="radio" name="vmProfile" value="${p.name}" ${p.name===j.current?'checked':''}>
+        <b>${p.label}</b> — ${p.desc}
+      </label>`).join('');
+  }).catch(alertErr);
+}
+function applyVmProfile(){
+  const el=document.querySelector('input[name="vmProfile"]:checked');
+  if(!el)return;
+  if(!confirm('Переключить режим ВМ? Состояние Windows будет сохранено, ВМ перезапустится.'))return;
+  api('/vm/apply',{method:'POST',body:JSON.stringify({profile:el.value})})
+  .then(()=>{loadVmInfo();loadAutoLog();}).catch(alertErr);
 }
 document.getElementById('courseStudent')&&(document.getElementById('courseStudent').outerHTML='<span id="courseStudent"></span>');
 document.getElementById('courseStudent').innerHTML='';
