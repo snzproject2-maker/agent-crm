@@ -14,6 +14,27 @@
 | VRDE | порт 3390 (удалённый экран VirtualBox) |
 | Учётка Windows | `agent` / `Agent123456!` (сменить после установки) |
 
+## Факт (2026-12-14)
+
+Windows 10 Pro 22H2 установлена, **диск C: расширен до 400 ГБ**,
+RDP включён и доступен (Kali: `192.168.8.98:3389`, `agent/Agent123456!`).
+sshd: служба падает по таймауту (Event 7000/7009) — чек-лист починки ниже.
+Внимание: брандмауэр Windows временно выключался для диагностики —
+**включить обратно** первой же командой.
+
+## Чек-лист починки sshd (в админ-PowerShell внутри ВМ)
+
+```powershell
+Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
+Remove-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+ssh-keygen -A
+Start-Service sshd
+Set-Service sshd -StartupType Automatic
+```
+
+После Guest Additions можно вставлять эти строки через общий буфер обмена.
+
 ## Как агент управляет Windows
 
 ```text
