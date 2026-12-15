@@ -600,23 +600,29 @@ def api_user_delete(uid):
 
 
 # --- course --------------------------------------------------------------------
-COURSE = [
-    {"module": "00", "title": "Введение", "lessons": [
-        ("01", "Зачем архитектору-конструктору ЛИРА"),
-        ("02", "Три машины: что где находится"),
-        ("03", "Obsidian и git: конспекты и синхронизация")]},
-    {"module": "01", "title": "Основы строительной механики", "lessons": [
-        ("01", "Балка на двух опорах"), ("02", "Рама"), ("03", "Ферма"), ("04", "Плита")]},
-    {"module": "02", "title": "LIRA-CAD: моделирование", "lessons": [
-        ("01", "Оси и этажи"), ("02", "Стены и проёмы"), ("03", "Колонны и балки"),
-        ("04", "Перекрытия"), ("05", "Сборка здания")]},
-    {"module": "03", "title": "Нагрузки и сочетания", "lessons": [
-        ("01", "Виды нагрузок"), ("02", "РСУ")]},
-    {"module": "04", "title": "LIRA-FEM: расчёт ЖБК", "lessons": [
-        ("01", "Армирование плиты"), ("02", "Армирование колонны"), ("03", "Армирование стены")]},
-    {"module": "05", "title": "Фундаменты и грунт", "lessons": [
-        ("01", "Плитный фундамент")]},
-    {"module": "06", "title": "Дипломный проект: комплекс зданий", "lessons": []},
+CLASSES = [
+    {"cls": "1", "title": "Фундамент", "chapters": [
+        {"module": "00", "title": "Введение", "lessons": [
+            ("01", "Зачем архитектору-конструктору ЛИРА"),
+            ("02", "Три машины: что где находится"),
+            ("03", "Obsidian и git: конспекты и синхронизация")]},
+        {"module": "01", "title": "Основы строительной механики", "lessons": [
+            ("01", "Балка на двух опорах"), ("02", "Рама"), ("03", "Ферма"), ("04", "Плита")]},
+    ]},
+    {"cls": "2", "title": "ЛИРА: моделирование и расчёт", "chapters": [
+        {"module": "02", "title": "LIRA-CAD: моделирование", "lessons": [
+            ("01", "Оси и этажи"), ("02", "Стены и проёмы"), ("03", "Колонны и балки"),
+            ("04", "Перекрытия"), ("05", "Сборка здания")]},
+        {"module": "03", "title": "Нагрузки и сочетания (РСУ)", "lessons": [
+            ("01", "Виды нагрузок"), ("02", "РСУ")]},
+        {"module": "04", "title": "LIRA-FEM: расчёт ЖБК", "lessons": [
+            ("01", "Армирование плиты"), ("02", "Армирование колонны"), ("03", "Армирование стены")]},
+    ]},
+    {"cls": "3", "title": "Проектная практика", "chapters": [
+        {"module": "05", "title": "Фундаменты и грунт", "lessons": [
+            ("01", "Плитный фундамент")]},
+        {"module": "06", "title": "Дипломный проект: комплекс зданий", "lessons": []},
+    ]},
 ]
 
 
@@ -637,21 +643,28 @@ def api_course():
     else:
         view_id = request.args.get("student_id", type=int) or (students[0]["id"] if students else None)
     out = []
-    for m in COURSE:
-        lessons = []
-        cnt_done = cnt_with_task = 0
-        for num, title in m["lessons"]:
-            t = lesson_status_for(view_id, m["module"], num) if view_id else None
-            if t:
-                cnt_with_task += 1
-                if t["status"] == "done":
-                    cnt_done += 1
-            lessons.append({"num": num, "title": f"{m['module']}-{num}. {title}",
-                            "status": t["status"] if t else None,
-                            "task_id": t["id"] if t else None})
-        out.append({"module": m["module"], "title": m["title"], "lessons": lessons,
-                    "done": cnt_done, "total": cnt_with_task})
-    return jsonify({"course": out, "students": students, "view_id": view_id})
+    for c in CLASSES:
+        chapters = []
+        cls_done = cls_total = 0
+        for ch in c["chapters"]:
+            lessons = []
+            ch_done = ch_total = 0
+            for num, title in ch["lessons"]:
+                t = lesson_status_for(view_id, ch["module"], num) if view_id else None
+                if t:
+                    ch_total += 1
+                    if t["status"] == "done":
+                        ch_done += 1
+                lessons.append({"num": num, "title": f"{ch['module']}-{num}. {title}",
+                                "status": t["status"] if t else None,
+                                "task_id": t["id"] if t else None})
+            chapters.append({"module": ch["module"], "title": ch["title"], "lessons": lessons,
+                             "done": ch_done, "total": ch_total})
+            cls_done += ch_done
+            cls_total += ch_total
+        out.append({"cls": c["cls"], "title": c["title"], "chapters": chapters,
+                    "done": cls_done, "total": cls_total})
+    return jsonify({"classes": out, "students": students, "view_id": view_id})
 
 
 @app.route("/api/course/assign", methods=["POST"])

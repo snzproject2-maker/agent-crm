@@ -389,23 +389,32 @@ function loadCourse(){
   const sel=document.getElementById('courseStudent');
   const sid=(ME.role!=='student'&&sel.querySelector('select'))?('?student_id='+sel.querySelector('select').value):'';
   api('/course'+sid).then(j=>{
-    COURSE=j.course;
+    COURSE=j.classes;
     if(ME.role!=='student'){
       sel.innerHTML='Ученик: <select onchange="loadCourse()">'+j.students.map(s=>`<option value="${s.id}" ${s.id===j.view_id?'selected':''}>${s.display}</option>`).join('')+'</select>';
     }
     const stName={queue:['Очередь','amber'],in_progress:['В работе','blue'],review:['На проверке','amber'],done:['Пройдено','green']};
-    document.getElementById('courseList').innerHTML=j.course.map(m=>{
-      const pct=m.total?Math.round(m.done*100/m.total):0;
-      return `<div class="card" style="margin-bottom:10px">
-        <h3>Модуль ${m.module}. ${m.title}</h3>
+    document.getElementById('courseList').innerHTML=j.classes.map(c=>{
+      const pct=c.total?Math.round(c.done*100/c.total):0;
+      return `<div class="card" style="margin-bottom:12px">
+        <h3 style="font-size:16px;color:var(--text);margin-bottom:4px">📘 Класс ${c.cls}. ${c.title}</h3>
         <div class="bar"><i style="width:${pct}%"></i></div>
-        <div class="sub">пройдено уроков: ${m.done} из ${m.total} (${pct}%)</div>
-        ${m.lessons.map(l=>{
-          const st=l.status?`<span class="pill ${stName[l.status][1]}">${stName[l.status][0]}</span>`:'<span class="pill" style="background:#f1f4f8;color:var(--muted)">не назначен</span>';
-          const ttl=l.title.replace(/'/g,"\\'");
-          const btn=(ME.role!=='student'&&!l.task_id)?`<button class="btn sm" onclick="assignLesson(${j.view_id},'${m.module}','${l.num}','${ttl}')">назначить</button>`:(l.task_id?`<button class="btn sm" onclick="openTask(${l.task_id})">открыть</button>`:'');
-          return `<div style="display:flex;gap:8px;align-items:center;padding:4px 0;font-size:13px"><span style="flex:1">• ${l.title}</span>${st}${btn}</div>`;
-        }).join('')||'<p class="sub">уроки в разработке</p>'}
+        <div class="sub">пройдено уроков: ${c.done} из ${c.total} (${pct}%)</div>
+        ${c.chapters.map(ch=>{
+          const cp=ch.total?Math.round(ch.done*100/ch.total):0;
+          return `<details ${ch.total>0&&ch.done<ch.total?'open':''} style="margin-top:10px;border:1px solid var(--border);border-radius:8px;padding:8px 12px">
+            <summary style="cursor:pointer;font-weight:600;font-size:14px">📖 Глава ${ch.module}. ${ch.title}
+              <span class="pill blue" style="margin-left:6px">${ch.done}/${ch.total}</span>
+              <span class="sub" style="margin-left:6px">${cp}%</span></summary>
+            <div style="padding:8px 0 2px 6px">
+            ${ch.lessons.map(l=>{
+              const st=l.status?`<span class="pill ${stName[l.status][1]}">${stName[l.status][0]}</span>`:'<span class="pill" style="background:#f1f4f8;color:var(--muted)">не назначен</span>';
+              const ttl=l.title.replace(/'/g,"\\'");
+              const btn=(ME.role!=='student'&&!l.task_id)?`<button class="btn sm" onclick="assignLesson(${j.view_id},'${ch.module}','${l.num}','${ttl}')">назначить</button>`:(l.task_id?`<button class="btn sm" onclick="openTask(${l.task_id})">открыть</button>`:'');
+              return `<div style="display:flex;gap:8px;align-items:center;padding:4px 0;font-size:13px"><span style="flex:1">• ${l.title}</span>${st}${btn}</div>`;
+            }).join('')||'<p class="sub">уроки в разработке</p>'}
+            </div></details>`;
+        }).join('')}
       </div>`;
     }).join('');
   }).catch(alertErr);
