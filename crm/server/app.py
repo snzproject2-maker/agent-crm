@@ -148,10 +148,12 @@ def init_db():
         );
         CREATE TABLE IF NOT EXISTS llm_providers(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            provider TEXT UNIQUE NOT NULL,
+            name TEXT UNIQUE NOT NULL,
+            provider TEXT NOT NULL,
             base_url TEXT NOT NULL DEFAULT '',
             enabled INTEGER NOT NULL DEFAULT 0,
-            models_json TEXT NOT NULL DEFAULT '[]'
+            models_json TEXT NOT NULL DEFAULT '[]',
+            env_key TEXT
         );
         CREATE TABLE IF NOT EXISTS llm_roles(
             role TEXT PRIMARY KEY,
@@ -179,6 +181,27 @@ def init_db():
             db.execute("ALTER TABLE questions ADD COLUMN unread_agent INTEGER NOT NULL DEFAULT 1")
         if "unread_student" not in qcols:
             db.execute("ALTER TABLE questions ADD COLUMN unread_student INTEGER NOT NULL DEFAULT 0")
+        lcols = [r[1] for r in db.execute("PRAGMA table_info(llm_providers)").fetchall()]
+        if lcols and "name" not in lcols:
+            db.executescript("""
+                ALTER TABLE llm_providers RENAME TO llm_providers_old;
+                CREATE TABLE llm_providers(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    provider TEXT NOT NULL,
+                    base_url TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    models_json TEXT NOT NULL DEFAULT '[]',
+                    env_key TEXT
+                );
+                INSERT INTO llm_providers(name, provider, base_url, enabled, models_json, env_key)
+                SELECT provider, provider, base_url, enabled, models_json,
+                       CASE provider WHEN 'openai' THEN 'OPENAI_API_KEY'
+                                     WHEN 'anthropic' THEN 'ANTHROPIC_API_KEY'
+                                     ELSE NULL END
+                FROM llm_providers_old;
+                DROP TABLE llm_providers_old;
+            """)
         db.commit()
 
 
@@ -1535,11 +1558,16 @@ def api_profile_tooltips():
 
 
 # --- LLM providers/roles (этап 1.5) -----------------------------------------------
-ENV_KEYS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
+ENV_KEYS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY",
+            "deepseek": "DEEPSEEK_API_KEY"}
+# (name, provider_type, base_url, enabled, models, env_key)
 LLM_PROVIDER_SEEDS = [
-    ("openai", "https://api.openai.com/v1", 1, ["gpt-4o", "gpt-4o-mini", "o1"]),
-    ("anthropic", "https://api.anthropic.com/v1", 0,
-     ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"]),
+    ("openai", "openai", "https://api.openai.com/v1", 1,
+     ["gpt-4o", "gpt-4o-mini", "o1"], "OPENAI_API_KEY"),
+    ("anthropic", "anthropic", "https://api.anthropic.com/v1", 0,
+     ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"], "ANTHROPIC_API_KEY"),
+    ("deepseek", "openai_compatible", "https://api.deepseek.com/v1", 1,
+     ["deepseek-chat", "deepseek-flash", "deepseek-reasoner"], "DEEPSEEK_API_KEY"),
 ]
 LLM_ROLE_SEEDS = [("architect", "gpt-4o", ""), ("student", "gpt-4o-mini", ""),
                   ("escalation", "o1", "")]
@@ -1547,9 +1575,15 @@ LLM_ROLE_SEEDS = [("architect", "gpt-4o", ""), ("student", "gpt-4o-mini", ""),
 
 def seed_llm():
     if not q1("SELECT id FROM llm_providers"):
-        for prov, base, en, models in LLM_PROVIDER_SEEDS:
-            q("INSERT INTO llm_providers(provider, base_url, enabled, models_json) "
-              "VALUES(?,?,?,?)", (prov, base, en, json.dumps(models)))
+        for name, prov, base, en, models, env in LLM_PROVIDER_SEEDS:
+            q("INSERT INTO llm_providers(name, provider, base_url, enabled, models_json, env_key) "
+              "VALUES(?,?,?,?,?,?)", (name, prov, base, en, json.dumps(models), env))
+    else:
+        # досид провайдеров, появившихся позже (например, deepseek) на существующей БД
+        for name, prov, base, en, models, env in LLM_PROVIDER_SEEDS:
+            if not q1("SELECT id FROM llm_providers WHERE name=?", (name,)):
+                q("INSERT INTO llm_providers(name, provider, base_url, enabled, models_json, env_key) "
+                  "VALUES(?,?,?,?,?,?)", (name, prov, base, en, json.dumps(models), env))
     if not q1("SELECT role FROM llm_roles"):
         for role, model, fb in LLM_ROLE_SEEDS:
             q("INSERT INTO llm_roles(role, model, fallback_model) VALUES(?,?,?)",
@@ -1557,7 +1591,8 @@ def seed_llm():
 
 
 def llm_providers():
-    rows = q("SELECT id, provider, base_url, enabled, models_json FROM llm_providers ORDER BY id")
+    rows = q("SELECT id, name, provider, base_url, enabled, models_json, env_key "
+             "FROM llm_providers ORDER BY id")
     for p in rows:
         try:
             p["models"] = json.loads(p["models_json"] or "[]")
@@ -1565,9 +1600,9 @@ def llm_providers():
             p["models"] = []
         p.pop("models_json", None)
         p["enabled"] = bool(p["enabled"])
-        env_var = ENV_KEYS.get(p["provider"], "")
+        env_var = (p.get("env_key") or ENV_KEYS.get(p["name"], "") or "").strip()
         p["env_var"] = env_var
-        p["key_in_env"] = bool(os.environ.get(env_var, "").strip())
+        p["key_in_env"] = bool(env_var and os.environ.get(env_var, "").strip())
     return rows
 
 
@@ -1580,12 +1615,12 @@ def api_llm_get():
                     "roles": q("SELECT role, model, fallback_model FROM llm_roles ORDER BY rowid")})
 
 
-@app.route("/api/llm/providers/<provider>", methods=["PUT"])
-def api_llm_provider_put(provider):
+@app.route("/api/llm/providers/<name>", methods=["PUT"])
+def api_llm_provider_put(name):
     u, err, code = require_role("admin")
     if err:
         return err, code
-    row = q1("SELECT * FROM llm_providers WHERE provider=?", (provider,))
+    row = q1("SELECT * FROM llm_providers WHERE name=?", (name,))
     if not row:
         return jsonify({"error": "провайдер не найден"}), 404
     data = request.get_json(silent=True) or {}
@@ -1595,9 +1630,13 @@ def api_llm_provider_put(provider):
     if not isinstance(models, list) or not all(isinstance(m, str) and m.strip() for m in models):
         return jsonify({"error": "models должен быть списком непустых строк"}), 400
     models = [m.strip() for m in models]
-    q("UPDATE llm_providers SET base_url=?, enabled=?, models_json=? WHERE provider=?",
-      (base_url, enabled, json.dumps(models), provider))
-    log_event(u["id"], f"[admin] llm провайдер {provider}: enabled={enabled}, моделей={len(models)}")
+    env_key = row["env_key"]
+    if isinstance(data.get("env_key"), str) and data["env_key"].strip():
+        env_key = data["env_key"].strip()
+    q("UPDATE llm_providers SET base_url=?, enabled=?, models_json=?, env_key=? WHERE name=?",
+      (base_url, enabled, json.dumps(models), env_key, name))
+    log_event(u["id"], f"[admin] llm провайдер {name} ({row['provider']}): "
+                       f"enabled={enabled}, моделей={len(models)}")
     return jsonify({"ok": True})
 
 
@@ -1622,21 +1661,23 @@ def api_llm_role_put(role):
     return jsonify({"ok": True})
 
 
-@app.route("/api/llm/test/<provider>", methods=["POST"])
-def api_llm_test(provider):
+@app.route("/api/llm/test/<name>", methods=["POST"])
+def api_llm_test(name):
     u, err, code = require_role("admin")
     if err:
         return err, code
-    row = q1("SELECT * FROM llm_providers WHERE provider=?", (provider,))
+    row = q1("SELECT * FROM llm_providers WHERE name=?", (name,))
     if not row:
         return jsonify({"error": "провайдер не найден"}), 404
-    env_var = ENV_KEYS.get(provider, "")
+    env_var = (row["env_key"] or ENV_KEYS.get(name, "") or "").strip()
+    if not env_var:
+        return jsonify({"ok": False, "error": "не задана ENV-переменная ключа (env_key)"}), 400
     key = os.environ.get(env_var, "").strip()
     if not key:
         return jsonify({"ok": False, "error": f"ключ не задан в ENV ({env_var})"}), 400
     url = row["base_url"].rstrip("/") + "/models"
-    headers = {"Authorization": "Bearer " + key} if provider == "openai" else \
-              {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    headers = ({"x-api-key": key, "anthropic-version": "2023-06-01"}
+               if row["provider"] == "anthropic" else {"Authorization": "Bearer " + key})
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=10) as r:

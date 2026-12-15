@@ -740,16 +740,17 @@ function llmRoleOption(m, cur){
 function loadLlm(){
   api('/llm').then(j=>{
     LLM_PROVIDERS=j.providers; LLM_ROLES=j.roles;
-    if(!LLM_PROVIDERS.find(p=>p.provider===LLM_ACTIVE))
-      LLM_ACTIVE=LLM_PROVIDERS[0]?LLM_PROVIDERS[0].provider:'openai';
+    if(!LLM_PROVIDERS.find(p=>p.name===LLM_ACTIVE))
+      LLM_ACTIVE=LLM_PROVIDERS[0]?LLM_PROVIDERS[0].name:'openai';
+    const provLabel={openai:'OpenAI',anthropic:'Anthropic',deepseek:'DeepSeek'};
     document.getElementById('llmProviderTabs').innerHTML=LLM_PROVIDERS.map(p=>
-      `<button class="btn sm ${p.provider===LLM_ACTIVE?'primary':''}" onclick="LLM_ACTIVE='${p.provider}';loadLlm()">${p.provider}</button>`).join('');
-    const p=LLM_PROVIDERS.find(x=>x.provider===LLM_ACTIVE)||{base_url:'',enabled:false,models:[],key_in_env:false,env_var:''};
+      `<button class="btn sm ${p.name===LLM_ACTIVE?'primary':''}" onclick="LLM_ACTIVE='${p.name}';loadLlm()">${provLabel[p.name]||p.name}</button>`).join('');
+    const p=LLM_PROVIDERS.find(x=>x.name===LLM_ACTIVE)||{name:'',provider:'',base_url:'',enabled:false,models:[],key_in_env:false,env_var:''};
     document.getElementById('llmBaseUrl').value=p.base_url||'';
     document.getElementById('llmEnabled').checked=!!p.enabled;
     document.getElementById('llmModels').value=(p.models||[]).join('\n');
     document.getElementById('llmKeyState').textContent=
-      'Ключ: только из ENV ('+(p.env_var||'—')+') — '+(p.key_in_env?'задан':'не задан');
+      'Ключ: '+(p.env_var||'—')+' (из ENV) — '+(p.key_in_env?'задан':'не задан');
     const avail=[];
     LLM_PROVIDERS.filter(x=>x.enabled).forEach(x=>(x.models||[]).forEach(m=>{if(!avail.includes(m))avail.push(m)}));
     const roleNames={architect:'Архитектор (work)',student:'Обучающийся (learning)',escalation:'Escalation'};
