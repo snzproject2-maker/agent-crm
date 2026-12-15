@@ -169,7 +169,10 @@ def propose_ingestion(book_slug: str, chapters: list[dict]) -> dict:
 
 def _git_commit(repo_root: Path, rel_paths: list[str], message: str) -> str | None:
     try:
-        subprocess.run(["git", "add", *rel_paths], cwd=repo_root, check=True,
+        existing = [p for p in rel_paths if (repo_root / p).exists()]
+        if not existing:
+            return None
+        subprocess.run(["git", "add", *existing], cwd=repo_root, check=True,
                        capture_output=True, text=True, timeout=30)
         r = subprocess.run(
             ["git", "-c", "user.name=ИИ-агент", "-c", "user.email=agent@agent-crm.local",
@@ -236,3 +239,189 @@ def finalize_ingestion(knowledge_root: str | Path, book_slug: str,
 
 def ask_clarification(question: str) -> dict:
     return {"ok": True, "question": question}
+
+
+# --- профиль WORK (этап 2.2) ------------------------------------------------------
+WORK_TOOLS = [
+    LEARNING_TOOLS[0],  # list_knowledge
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_knowledge",
+            "description": "Предложить к записи файлы знаний из диалога (черновик → панель справа). "
+                           "Ничего не пишет до подтверждения пользователем.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {"type": "string", "enum": ["rule", "principle", "tool"]},
+                                "slug": {"type": "string"},
+                                "content": {"type": "string"},
+                            },
+                            "required": ["type", "slug", "content"],
+                        },
+                    },
+                },
+                "required": ["files"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "finalize_knowledge",
+            "description": "Записать знания после подтверждения: knowledge/rules|principles|tools/<slug>.md "
+                           "(source: dialog), INDEX.md, git-коммит [agent]. Только после подтверждения.",
+            "parameters": {
+                "type": "object",
+                "properties": {"confirm": {"type": "boolean"}},
+                "required": ["confirm"],
+            },
+        },
+    },
+    LEARNING_TOOLS[3],  # ask_clarification
+    {
+        "type": "function",
+        "function": {
+            "name": "update_task",
+            "description": "Обновить статус задачи CRM (только in_progress / review; done не трогать) "
+                           "и при необходимости добавить комментарий.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "integer"},
+                    "status": {"type": "string", "enum": ["in_progress", "review"]},
+                    "comment": {"type": "string"},
+                },
+                "required": ["task_id", "status"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "request_review",
+            "description": "Перевести задачу CRM в статус «На проверке» и добавить комментарий с причиной.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "integer"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["task_id", "reason"],
+            },
+        },
+    },
+]
+
+WORK_FOLDERS = {"rule": "rules", "principle": "principles", "tool": "tools"}
+
+
+def _work_file_text(type_: str, slug: str, content: str) -> tuple[str, str, str]:
+    folder = WORK_FOLDERS.get(type_, "rules")
+    fname = f"{slugify(slug)}.md"
+    body = content.strip()
+    if "## " not in body:
+        body = ("## Описание\n\n" + body + "\n\n## Когда применять\n\n## Входы\n\n"
+                "## Выходы\n\n## Ограничения\n\n## Примеры\n\n## Связи")
+    today = date.today().isoformat()
+    text = (
+        "---\n"
+        f"type: {type_}\n"
+        f"slug: {slugify(slug)}\n"
+        f"tags: [dialog, {type_}]\n"
+        "source: dialog\n"
+        f"date: {today}\n"
+        "status: draft\n"
+        "---\n\n"
+        f"# {slug}\n\n"
+        f"{body}\n"
+    )
+    return folder, fname, text
+
+
+def normalize_work_files(files: list[dict]) -> list[dict]:
+    norm: list[dict] = []
+    for f in files or []:
+        t = str(f.get("type") or "rule").strip().lower()
+        if t not in WORK_FOLDERS:
+            raise ValueError("type должен быть rule|principle|tool")
+        slug = slugify(str(f.get("slug") or ""))
+        content = str(f.get("content") or "").strip()
+        if not content:
+            raise ValueError("пустой content")
+        norm.append({"type": t, "slug": slug, "content": content[:4000]})
+    if not norm:
+        raise ValueError("нужен хотя бы один файл")
+    return norm
+
+
+def propose_knowledge(files: list[dict]) -> dict:
+    """Черновик файлов знаний (из диалога). Ничего не пишет на диск."""
+    norm = normalize_work_files(files)
+    lines = [f"### Знания к записи: {len(norm)} файл(а)", ""]
+    for i, f in enumerate(norm, 1):
+        folder = WORK_FOLDERS[f["type"]]
+        preview = f["content"][:200].replace("\n", " ")
+        lines.append(f"{i}. **{folder}/{f['slug']}.md** ({f['type']}) — {preview}")
+    lines += ["", "После подтверждения: `knowledge/<rules|principles|tools>/`, "
+                  "обновление INDEX.md, git-коммит `[agent]`."]
+    draft_id = f"know-{date.today().strftime('%Y%m%d')}-{norm[0]['slug']}"
+    card = {
+        "type": "draft",
+        "id": draft_id,
+        "title": f"Запись знаний: {', '.join(f['slug'] for f in norm)}",
+        "content": "\n".join(lines),
+    }
+    return {"card": card, "payload": {"files": norm}}
+
+
+def _update_index_knowledge(knowledge_root: Path) -> None:
+    index = knowledge_root / "INDEX.md"
+    lines = ["<!-- knowledge:start -->", "## Правила, принципы, инструменты (из диалога)", ""]
+    for folder in ("rules", "principles", "tools"):
+        d = knowledge_root / folder
+        if d.exists():
+            fs = sorted(f.name for f in d.glob("*.md"))
+            if fs:
+                lines.append(f"- `{folder}` — {len(fs)}: " +
+                             ", ".join(f"{folder}/{f}" for f in fs))
+    lines.append("<!-- knowledge:end -->")
+    block = "\n".join(lines)
+    text = index.read_text(encoding="utf-8") if index.exists() else "# База знаний\n"
+    if "<!-- knowledge:start -->" in text and "<!-- knowledge:end -->" in text:
+        pre = text.split("<!-- knowledge:start -->")[0]
+        post = text.split("<!-- knowledge:end -->")[1]
+        text = pre + block + post
+    else:
+        text = text.rstrip() + "\n\n" + block + "\n"
+    index.write_text(text, encoding="utf-8")
+
+
+def finalize_work_knowledge(knowledge_root: str | Path, files: list[dict],
+                            confirm: bool = False, edits: str | None = None) -> dict:
+    if not confirm:
+        return {"ok": False, "error": "требуется подтверждение пользователя"}
+    root = Path(knowledge_root)
+    norm = normalize_work_files(files)
+    written: list[str] = []
+    for f in norm:
+        folder, fname, text = _work_file_text(f["type"], f["slug"], f["content"])
+        d = root / folder
+        d.mkdir(parents=True, exist_ok=True)
+        (d / fname).write_text(text, encoding="utf-8")
+        written.append(f"knowledge/{folder}/{fname}")
+    _update_index_knowledge(root)
+    repo_root = root.parent
+    folders = sorted({str(Path(w).parent) for w in written})
+    commit = _git_commit(repo_root, folders + ["knowledge/INDEX.md"],
+                         f"[agent] knowledge: {', '.join(f['slug'] for f in norm)}")
+    report = (f"✅ Знания записаны: файлов {len(written)} "
+              f"({', '.join(written)}), INDEX.md обновлён" +
+              (f", коммит `{commit}`" if commit else ", коммит не создан") +
+              (f". Правка пользователя учтена: «{edits[:120]}»" if edits else "") + ".")
+    return {"ok": True, "files": written, "commit": commit, "report": report}

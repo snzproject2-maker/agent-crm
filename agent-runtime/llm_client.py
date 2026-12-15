@@ -144,6 +144,8 @@ class LLMClient:
         has_tool_result = any(m.get("role") == "tool" for m in messages)
         tin = sum(len(str(m.get("content") or "")) for m in messages) // 4
         low = last_user.lower()
+        if not has_tool_result and tools and model != "gpt-4o-mini":
+            return self._mock_work(last_user, low, model, tin, tools)
         if not has_tool_result and tools and any(k in low for k in
                                                  ("книг", "глав", "ingest", "загруз")):
             text = "Готовлю разметку книги — проверьте черновик справа и подтвердите."
@@ -156,10 +158,51 @@ class LLMClient:
             return LLMResult(text, [{"id": "call_mock_1", "name": "propose_ingestion",
                                      "arguments": args}], model, tin, tout,
                              self.cost(model, tin, tout))
+        if has_tool_result:
+            if model != "gpt-4o-mini":
+                content = "Готово (mock): действие выполнено."
+                tout = len(content) // 4
+                return LLMResult(content, [], model, tin, tout, self.cost(model, tin, tout))
         content = ("Разметка подготовлена и показана пользователю. Запись выполняется "
                    "после подтверждения черновика в интерфейсе."
                    if has_tool_result else
                    f"Заглушка LLM (mock): получено «{last_user[:120]}». "
                    f"Для загрузки книги напишите: загрузи книгу /ingest <slug>.")
+        tout = len(content) // 4
+        return LLMResult(content, [], model, tin, tout, self.cost(model, tin, tout))
+
+    # --- mock для профиля work (gpt-4o) ------------------------------------
+    def _mock_work(self, last_user: str, low: str, model: str, tin: int,
+                   tools: list[dict]) -> LLMResult:
+        m = re.search(r"/review\s+(\d+)", low)
+        if m:
+            args = {"task_id": int(m.group(1)), "reason": "Готово к проверке (mock)"}
+            text = "Перевожу задачу на проверку."
+            tout = len(text) // 4
+            return LLMResult(text, [{"id": "call_mock_work_1", "name": "request_review",
+                                     "arguments": args}], model, tin, tout,
+                             self.cost(model, tin, tout))
+        m = re.search(r"/update\s+(\d+)\s+(in_progress|review)", low)
+        if m:
+            args = {"task_id": int(m.group(1)), "status": m.group(2),
+                    "comment": "Статус обновлён агентом (mock)"}
+            text = f"Обновляю задачу #{m.group(1)} → {m.group(2)}."
+            tout = len(text) // 4
+            return LLMResult(text, [{"id": "call_mock_work_2", "name": "update_task",
+                                     "arguments": args}], model, tin, tout,
+                             self.cost(model, tin, tout))
+        if any(k in low for k in ("правил", "принцип", "запиши", "/rule", "/principle")):
+            t = "principle" if "принцип" in low else "rule"
+            ms = re.search(r"/(?:rule|principle)\s+([a-z0-9-]+)", low)
+            slug = ms.group(1) if ms else "pravilo-iz-dialoga"
+            args = {"files": [{"type": t, "slug": slug,
+                               "content": last_user[:500]}]}
+            text = "Подготовил файл знаний — проверьте черновик справа и подтвердите."
+            tout = len(text) // 4
+            return LLMResult(text, [{"id": "call_mock_work_3", "name": "propose_knowledge",
+                                     "arguments": args}], model, tin, tout,
+                             self.cost(model, tin, tout))
+        content = (f"Заглушка LLM (work, mock): получено «{last_user[:120]}». "
+                   f"Примеры: «запиши правило /rule <slug> …», /update <id> review, /review <id>.")
         tout = len(content) // 4
         return LLMResult(content, [], model, tin, tout, self.cost(model, tin, tout))

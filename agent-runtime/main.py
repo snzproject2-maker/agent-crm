@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Рантайм ИИ-агента «Второй мозг» — этап 2.1: профиль learning (ingestion).
+"""Рантайм ИИ-агента «Второй мозг».
 
-Цикл: poll CRM (/api/chat/pending) → LLM (gpt-4o-mini) + tools →
+Этап 2.1: профиль learning (ingestion книг, gpt-4o-mini).
+Этап 2.2: профиль work (знания из диалога, задачи CRM, gpt-4o).
+
+Цикл: poll CRM (/api/chat/pending?mode=learning|work) → LLM + tools →
 ответ в чат (/api/chat/agent-reply) → ожидание подтверждения → запись
-файлов в knowledge/books/<slug>/, INDEX.md, git-commit [agent].
+файлов в knowledge/..., INDEX.md, git-commit [agent].
 """
 from __future__ import annotations
 
@@ -66,9 +69,34 @@ class CrmClient:
                               "tool_calls": tool_calls or []}, timeout=15)
         r.raise_for_status()
 
+    # --- задачи (профиль work) -------------------------------------------
+    def tasks(self) -> list[dict]:
+        r = self.s.get(self.base + "/api/tasks", timeout=15)
+        r.raise_for_status()
+        return r.json().get("tasks", [])
+
+    def task(self, tid: int) -> dict:
+        r = self.s.get(self.base + f"/api/tasks/{tid}", timeout=15)
+        if r.status_code == 404:
+            raise LookupError("задача не найдена")
+        r.raise_for_status()
+        return r.json().get("task", {})
+
+    def move_task(self, tid: int, to: str) -> dict:
+        r = self.s.post(self.base + f"/api/tasks/{tid}/move", json={"to": to}, timeout=15)
+        if r.status_code >= 400:
+            raise RuntimeError(r.json().get("error", r.text[:200]))
+        return r.json()
+
+    def comment_task(self, tid: int, body: str) -> None:
+        r = self.s.post(self.base + f"/api/tasks/{tid}/comments",
+                        json={"body": body}, timeout=15)
+        if r.status_code >= 400:
+            raise RuntimeError(r.json().get("error", r.text[:200]))
+
 
 class State:
-    """Состояние рантайма: черновики ingestion + дневной расход токенов."""
+    """Состояние рантайма: черновики (ingestion/knowledge) + дневной расход."""
 
     def __init__(self, state_dir: str):
         self.dir = Path(state_dir)
@@ -107,6 +135,7 @@ class State:
         self.usage_path.write_text(json.dumps(u, ensure_ascii=False), encoding="utf-8")
 
 
+# --- исполнение инструментов -------------------------------------------------------
 def execute_learning_tool(cfg: dict, state: State, sid: int,
                           tc: dict, draft_cards: list[dict]) -> dict:
     name = tc.get("name", "")
@@ -122,7 +151,10 @@ def execute_learning_tool(cfg: dict, state: State, sid: int,
         except ValueError as e:
             return {"ok": False, "error": str(e)}
         drafts = state.load_drafts()
-        drafts[res["card"]["id"]] = {"session_id": sid, "payload": res["payload"],
+        if res["card"]["id"] in drafts:
+            res["card"]["id"] += f"-{len(drafts) + 1}"
+        drafts[res["card"]["id"]] = {"session_id": sid, "kind": "ingestion",
+                                     "payload": res["payload"],
                                      "created": datetime.now().isoformat(timespec="seconds")}
         state.save_drafts(drafts)
         draft_cards.append(res["card"])
@@ -136,22 +168,106 @@ def execute_learning_tool(cfg: dict, state: State, sid: int,
     return {"ok": False, "error": f"неизвестный инструмент: {name}"}
 
 
-def process_pending(cfg: dict, crm: CrmClient, llm: LLMClient, state: State) -> None:
+def execute_work_tool(cfg: dict, crm: CrmClient, state: State, sid: int,
+                      tc: dict, draft_cards: list[dict]) -> dict:
+    name = tc.get("name", "")
+    args = tc.get("arguments") or {}
+    kroot = cfg["knowledge"]["root"]
+    if name == "list_knowledge":
+        return {"items": tools.list_knowledge(kroot, type=args.get("type"),
+                                              query=args.get("query"))}
+    if name == "propose_knowledge":
+        try:
+            res = tools.propose_knowledge(args.get("files") or [])
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        drafts = state.load_drafts()
+        if res["card"]["id"] in drafts:
+            res["card"]["id"] += f"-{len(drafts) + 1}"
+        drafts[res["card"]["id"]] = {"session_id": sid, "kind": "knowledge",
+                                     "payload": res["payload"],
+                                     "created": datetime.now().isoformat(timespec="seconds")}
+        state.save_drafts(drafts)
+        draft_cards.append(res["card"])
+        return {"ok": True, "draft_id": res["card"]["id"],
+                "note": "черновик показан пользователю справа; запись — после подтверждения"}
+    if name == "finalize_knowledge":
+        return {"ok": False, "reason": "требуется подтверждение пользователя "
+                                       "(кнопка «Подтвердить» в интерфейсе)"}
+    if name == "ask_clarification":
+        return tools.ask_clarification(args.get("question", ""))
+    if name in ("update_task", "request_review"):
+        try:
+            tid = int(args.get("task_id"))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "нужен числовой task_id"}
+        try:
+            task = crm.task(tid)
+        except LookupError:
+            return {"ok": False, "error": f"задача #{tid} не найдена"}
+        except requests.RequestException as e:
+            return {"ok": False, "error": f"CRM недоступна: {e}"}
+        if task.get("status") == "done":
+            return {"ok": False, "error": "задача завершена (done) — изменения запрещены"}
+        if name == "update_task":
+            to = str(args.get("status") or "")
+            if to not in ("in_progress", "review"):
+                return {"ok": False, "error": "допустимы статусы только in_progress / review"}
+            comment = (args.get("comment") or "").strip()
+        else:
+            to = "review"
+            comment = str(args.get("reason") or "").strip() or "Готово к проверке"
+        try:
+            crm.move_task(tid, to)
+            if comment:
+                crm.comment_task(tid, comment)
+        except (RuntimeError, requests.RequestException) as e:
+            return {"ok": False, "error": str(e)}
+        audit.log_agent_event(cfg["crm"]["db_path"],
+                              "request_review" if name == "request_review" else "update_task",
+                              session_id=sid, task_id=tid,
+                              payload={"to": to, "comment": comment[:200]})
+        return {"ok": True, "task_id": tid, "status": to, "comment": comment}
+    return {"ok": False, "error": f"неизвестный инструмент: {name}"}
+
+
+# --- обработка сообщений -----------------------------------------------------------
+def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
+                 mode: str) -> None:
     limits = cfg["limits"]
-    model = cfg["model_learning"]
-    for item in crm.pending("learning"):
+    if mode == "learning":
+        model = cfg["model_learning"]
+        tool_schemas = tools.LEARNING_TOOLS
+
+        def executor(tc: dict, cards: list[dict], sid: int) -> dict:
+            return execute_learning_tool(cfg, state, sid, tc, cards)
+    else:
+        model = cfg["model_work"]
+        tool_schemas = tools.WORK_TOOLS
+
+        def executor(tc: dict, cards: list[dict], sid: int) -> dict:
+            return execute_work_tool(cfg, crm, state, sid, tc, cards)
+
+    for item in crm.pending(mode):
         sid = item["session_id"]
         usage = state.load_usage()
         if usage["cost_usd"] >= float(limits["max_cost_per_day_usd"]):
             crm.agent_reply(sid, "⚠️ Дневной лимит стоимости LLM исчерпан — попробуйте завтра.")
-            audit.log_agent_event(cfg["crm"]["db_path"], "limit_exceeded",
-                                  session_id=sid,
+            audit.log_agent_event(cfg["crm"]["db_path"], "limit_exceeded", session_id=sid,
                                   payload={"limit": limits["max_cost_per_day_usd"]})
             continue
 
         history = crm.session_messages(sid, after=0)
-        messages = context_builder.build_learning_messages(
-            item["content"], history, cfg["knowledge"]["root"])
+        if mode == "learning":
+            messages = context_builder.build_learning_messages(
+                item["content"], history, cfg["knowledge"]["root"])
+        else:
+            try:
+                task_rows = crm.tasks()
+            except requests.RequestException:
+                task_rows = None
+            messages = context_builder.build_work_messages(
+                item["content"], history, cfg["knowledge"]["root"], tasks=task_rows)
         llm_messages: list[dict] = list(messages)
 
         total_in = total_out = 0
@@ -161,7 +277,7 @@ def process_pending(cfg: dict, crm: CrmClient, llm: LLMClient, state: State) -> 
         final_text = ""
         try:
             for _step in range(6):
-                res = llm.chat(llm_messages, tools=tools.LEARNING_TOOLS, model=model)
+                res = llm.chat(llm_messages, tools=tool_schemas, model=model)
                 total_in += res.tokens_in
                 total_out += res.tokens_out
                 total_cost += res.cost_usd
@@ -171,8 +287,7 @@ def process_pending(cfg: dict, crm: CrmClient, llm: LLMClient, state: State) -> 
                     break
                 if tool_count + len(res.tool_calls) > int(limits["max_tool_calls_per_task"]):
                     final_text = "⚠️ Достигнут лимит вызовов инструментов."
-                    audit.log_agent_event(cfg["crm"]["db_path"], "tool_limit",
-                                          session_id=sid,
+                    audit.log_agent_event(cfg["crm"]["db_path"], "tool_limit", session_id=sid,
                                           payload={"limit": limits["max_tool_calls_per_task"]})
                     break
                 tool_count += len(res.tool_calls)
@@ -185,7 +300,7 @@ def process_pending(cfg: dict, crm: CrmClient, llm: LLMClient, state: State) -> 
                                    for tc in res.tool_calls]})
                 asked = False
                 for tc in res.tool_calls:
-                    output = execute_learning_tool(cfg, state, sid, tc, draft_cards)
+                    output = executor(tc, draft_cards, sid)
                     llm_messages.append({"role": "tool", "tool_call_id": tc["id"],
                                          "content": json.dumps(output, ensure_ascii=False)})
                     if tc["name"] == "ask_clarification":
@@ -195,8 +310,7 @@ def process_pending(cfg: dict, crm: CrmClient, llm: LLMClient, state: State) -> 
                     break
                 if total_in + total_out > int(limits["max_tokens_per_task"]):
                     final_text = "⚠️ Достигнут лимит токенов на задачу."
-                    audit.log_agent_event(cfg["crm"]["db_path"], "token_limit",
-                                          session_id=sid,
+                    audit.log_agent_event(cfg["crm"]["db_path"], "token_limit", session_id=sid,
                                           payload={"limit": limits["max_tokens_per_task"]})
                     break
         except LLMError as e:
@@ -207,13 +321,20 @@ def process_pending(cfg: dict, crm: CrmClient, llm: LLMClient, state: State) -> 
         crm.agent_reply(sid, final_text, draft_cards)
         state.add_usage(total_in, total_out, total_cost)
         audit.log_agent_event(cfg["crm"]["db_path"], "chat_reply", session_id=sid,
-                              payload={"tools": tool_count, "drafts": len(draft_cards)},
+                              payload={"mode": mode, "tools": tool_count,
+                                       "drafts": len(draft_cards)},
                               tokens_in=total_in, tokens_out=total_out, model=model,
                               tool_calls_count=tool_count, cost_usd=total_cost)
-        print(f"[runtime] reply session={sid} tokens={total_in}/{total_out} "
+        print(f"[runtime] {mode} reply session={sid} tokens={total_in}/{total_out} "
               f"cost=${total_cost:.6f} tools={tool_count} drafts={len(draft_cards)}")
 
 
+def process_pending(cfg: dict, crm: CrmClient, llm: LLMClient, state: State) -> None:
+    _handle_mode(cfg, crm, llm, state, "learning")
+    _handle_mode(cfg, crm, llm, state, "work")
+
+
+# --- обработка подтверждений -------------------------------------------------------
 def process_confirmations(cfg: dict, crm: CrmClient, state: State) -> None:
     drafts = state.load_drafts()
     if not drafts:
@@ -241,29 +362,36 @@ def process_confirmations(cfg: dict, crm: CrmClient, state: State) -> None:
                     decision = "reject"
         if not decision:
             continue
+        kind = d.get("kind", "ingestion")
         payload = d["payload"]
         if decision in ("approve", "edit"):
-            res = tools.finalize_ingestion(cfg["knowledge"]["root"],
-                                           payload["book_slug"], payload["chapters"],
-                                           confirm=True, edits=edited)
+            if kind == "knowledge":
+                res = tools.finalize_work_knowledge(cfg["knowledge"]["root"],
+                                                    payload["files"], confirm=True, edits=edited)
+            else:
+                res = tools.finalize_ingestion(cfg["knowledge"]["root"],
+                                               payload["book_slug"], payload["chapters"],
+                                               confirm=True, edits=edited)
             if res.get("ok"):
                 crm.agent_reply(sid, res["report"])
-                audit.log_agent_event(cfg["crm"]["db_path"], "ingestion_finalized",
+                audit.log_agent_event(cfg["crm"]["db_path"],
+                                      "knowledge_finalized" if kind == "knowledge"
+                                      else "ingestion_finalized",
                                       session_id=sid,
-                                      payload={"book_slug": payload["book_slug"],
-                                               "files": len(res["files"]),
+                                      payload={"files": len(res["files"]),
                                                "commit": res.get("commit")})
-                print(f"[runtime] ingestion finalized: {payload['book_slug']} "
-                      f"files={len(res['files'])} commit={res.get('commit')}")
+                print(f"[runtime] {kind} finalized: files={len(res['files'])} "
+                      f"commit={res.get('commit')}")
             else:
                 crm.agent_reply(sid, "⚠️ Не удалось записать: " + res.get("error", ""))
-                audit.log_agent_event(cfg["crm"]["db_path"], "ingestion_failed",
+                audit.log_agent_event(cfg["crm"]["db_path"], "finalize_failed",
                                       session_id=sid, payload={"error": res.get("error")})
         elif decision == "reject":
-            audit.log_agent_event(cfg["crm"]["db_path"], "ingestion_rejected",
-                                  session_id=sid,
-                                  payload={"book_slug": payload["book_slug"]})
-            print(f"[runtime] ingestion rejected: {payload['book_slug']}")
+            audit.log_agent_event(cfg["crm"]["db_path"],
+                                  "knowledge_rejected" if kind == "knowledge"
+                                  else "ingestion_rejected",
+                                  session_id=sid, payload={"kind": kind})
+            print(f"[runtime] {kind} rejected: {draft_id}")
         del drafts[draft_id]
         changed = True
     if changed:
@@ -286,8 +414,9 @@ def main() -> None:
     llm = LLMClient(pricing=cfg.get("pricing_usd_per_1m", {}), mock=args.mock)
     state = State(cfg["runtime"]["state_dir"])
     interval = args.interval or int(cfg["runtime"].get("poll_interval_sec", 3))
-    print(f"[runtime] старт: CRM={cfg['crm']['base_url']} mode=learning "
-          f"model={cfg['model_learning']} mock={args.mock}")
+    print(f"[runtime] старт: CRM={cfg['crm']['base_url']} "
+          f"models: learning={cfg['model_learning']}, work={cfg['model_work']} "
+          f"mock={args.mock}")
 
     while True:
         try:

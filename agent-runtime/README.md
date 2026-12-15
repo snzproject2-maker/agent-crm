@@ -1,6 +1,7 @@
 # agent-runtime — рантайм ИИ-агента «Второй мозг»
 
 Этап 2.1: скелет рантайма + профиль **learning** (ingestion книг, модель gpt-4o-mini).
+Этап 2.2: профиль **work** (знания из диалога + задачи CRM, модель gpt-4o).
 
 ## Структура
 
@@ -55,3 +56,22 @@ python3 main.py --once         # один цикл и выход
 - `max_cost_per_day_usd` — дневной бюджет (считается по `pricing_usd_per_1m`),
   при исчерпании агент отвечает отказом и пишет событие `limit_exceeded`;
 - все расходы и tool-calls пишутся в `events` (`[agent] … tokens_in=… tokens_out=… cost_usd=…`).
+
+## Поток work (знания из диалога + задачи)
+
+1. Архитектор (admin/architect) пишет в чат режима «Работа» (gpt-4o):
+   - «запиши правило …» → `propose_knowledge(files=[{type, slug, content}])`
+     (типы: `rule` → `knowledge/rules/`, `principle` → `knowledge/principles/`,
+     `tool` → `knowledge/tools/`; frontmatter `source: dialog`);
+   - черновик появляется справа; после **Подтвердить** → `finalize_knowledge`:
+     запись файлов, обновление INDEX.md (блок `<!-- knowledge:start -->`),
+     git-коммит `[agent] knowledge: <slug>`, отчёт в чат;
+   - «/update <id> <in_progress|review>» → `update_task` (смена статуса + комментарий);
+   - «/review <id>» → `request_review` (статус review + комментарий с причиной).
+2. Защита: задачи в статусе `done` не изменяются; допустимые статусы только
+   `in_progress` / `review`.
+3. Контекст work: системный промпт (границы: не менять настройки, не трогать
+   users, не выходить за knowledge.root) + INDEX + до 3 релевантных файлов
+   knowledge/ (по совпадению слов) + сводка текущих задач CRM.
+4. Все действия (chat_reply, update_task, request_review, knowledge_finalized)
+   пишутся в `events` с тегом `[agent]`, токенами и стоимостью.
