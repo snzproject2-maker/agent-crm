@@ -3,6 +3,7 @@
 Этап 2.1: скелет рантайма + профиль **learning** (ingestion книг, модель gpt-4o-mini).
 Этап 2.2: профиль **work** (знания из диалога + задачи CRM, модель gpt-4o).
 Этап 2.3: **escalation** — повышение до o1/Claude по триггерам.
+Этап 2.4: **mode execution** — опрос задач CRM (assigned/queue), выполнение, review.
 
 ## Структура
 
@@ -90,3 +91,29 @@ python3 main.py --once         # один цикл и выход
 (без инструментов, по уже собранному контексту). В `events` пишется:
 `[agent] escalation session=… model=<модель> tokens_in=… cost_usd=… payload={"reason": "<триггер>", "from_model": "…", "to_model": "…"}`.
 Без триггера используется модель профиля по умолчанию (learning gpt-4o-mini / work gpt-4o).
+
+## Mode execution — интеграция с задачами (этап 2.4)
+
+```bash
+python3 main.py --tasks                 # цикл: брать задачи queue → выполнять → review
+python3 main.py --tasks --once          # обработать одну задачу
+python3 main.py --tasks --once --dry-run  # план без реального LLM и без изменений CRM
+python3 main.py --once                  # (без --tasks) один цикл чата, как раньше
+```
+
+Поток одной задачи (`execute_task`):
+1. `GET /api/tasks` → первая задача в статусе `execution.assigned_status` (по умолчанию `queue`).
+2. Проверка `max_cost_per_day_usd` (при превышении — задача не берётся, событие `limit_exceeded`).
+3. Взятие: `queue → in_progress` + комментарий «🤖 Агент взял задачу в работу», событие `task_taken`.
+4. Контекст: `build_execution_messages` — инструкция исполнителя + INDEX + до 3 релевантных
+   файлов knowledge/ + описание задачи.
+5. LLM (`model_work` = gpt-4o) + инструменты (`WORK_TOOLS`): `list_knowledge`, `request_review`,
+   `update_task`, `ask_clarification` … цикл tool_calls до финального ответа.
+6. Финальный ответ пишется комментарием к задаче; `request_review` переводит её в `review`.
+7. Учёт: токены/стоимость в `state/usage.json` + событие `task_executed` (`[agent] … tokens_in=… cost_usd=…`).
+
+`--dry-run`: LLM = mock, мутации CRM отключены — печатается план (`would_call`)
+и пишется событие `task_dry_run`.
+
+Ограничения безопасности: задача в `done` не меняется; агенту недоступны настройки,
+пользователи и SSH к Windows-ВМ.

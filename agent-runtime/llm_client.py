@@ -160,6 +160,15 @@ class LLMClient:
             tout = len(content) // 4
             return LLMResult(content, [], model, tin, tout, self.cost(model, tin, tout))
         if not has_tool_result and tools and model != "gpt-4o-mini":
+            m_exec = re.search(r"Выполни задачу #(\d+)", last_user)
+            if m_exec:
+                tid = int(m_exec.group(1))
+                args = {"task_id": tid, "reason": "Задача выполнена (mock)"}
+                text = "Задача выполнена, передаю на проверку."
+                tout = len(text) // 4
+                return LLMResult(text, [{"id": "call_mock_exec_1", "name": "request_review",
+                                         "arguments": args}], model, tin, tout,
+                                 self.cost(model, tin, tout))
             return self._mock_work(last_user, low, model, tin, tools)
         if not has_tool_result and tools and any(k in low for k in
                                                  ("книг", "глав", "ingest", "загруз")):

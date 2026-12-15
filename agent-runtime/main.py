@@ -460,10 +460,115 @@ def process_confirmations(cfg: dict, crm: CrmClient, state: State) -> None:
         state.save_drafts(drafts)
 
 
+# --- MODE EXECUTION: интеграция с задачами (этап 2.4) ------------------------------
+def execute_task(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
+                 dry_run: bool = False) -> bool:
+    """Взять одну задачу в статусе assigned (queue), выполнить через LLM+инструменты.
+    Возвращает True, если задача была найдена."""
+    limits = cfg["limits"]
+    assigned = cfg.get("execution", {}).get("assigned_status", "queue")
+    tasks = crm.tasks()
+    candidates = [t for t in tasks if t.get("status") == assigned]
+    if not candidates:
+        print(f"[runtime] задач в статусе '{assigned}' нет")
+        return False
+    task = candidates[0]
+    tid = int(task["id"])
+    if not dry_run:
+        usage = state.load_usage()
+        if usage["cost_usd"] >= float(limits["max_cost_per_day_usd"]):
+            audit.log_agent_event(cfg["crm"]["db_path"], "limit_exceeded", task_id=tid,
+                                  payload={"limit": limits["max_cost_per_day_usd"]})
+            print("[runtime] дневной лимит стоимости достигнут — задача не взята")
+            return True
+
+    llm_messages = context_builder.build_execution_messages(task, cfg["knowledge"]["root"])
+    model = cfg["model_work"]
+    total_in = total_out = tool_count = 0
+    total_cost = 0.0
+    final_text = ""
+    planned: list[dict] = []
+
+    if not dry_run:
+        crm.move_task(tid, "in_progress")
+        crm.comment_task(tid, "🤖 Агент взял задачу в работу.")
+        audit.log_agent_event(cfg["crm"]["db_path"], "task_taken", task_id=tid,
+                              payload={"from": assigned, "to": "in_progress"})
+        print(f"[runtime] задача #{tid} взята в работу")
+
+    try:
+        for _step in range(6):
+            res = llm.chat(llm_messages, tools=tools.WORK_TOOLS, model=model)
+            total_in += res.tokens_in
+            total_out += res.tokens_out
+            total_cost += res.cost_usd
+            if res.content:
+                final_text = res.content
+            if not res.tool_calls:
+                break
+            if tool_count + len(res.tool_calls) > int(limits["max_tool_calls_per_task"]):
+                final_text = "⚠️ Достигнут лимит вызовов инструментов."
+                audit.log_agent_event(cfg["crm"]["db_path"], "tool_limit", task_id=tid,
+                                      payload={"limit": limits["max_tool_calls_per_task"]})
+                break
+            tool_count += len(res.tool_calls)
+            llm_messages.append({
+                "role": "assistant", "content": res.content or "",
+                "tool_calls": [{"id": tc["id"], "type": "function",
+                                "function": {"name": tc["name"],
+                                             "arguments": json.dumps(tc["arguments"],
+                                                                     ensure_ascii=False)}}
+                               for tc in res.tool_calls]})
+            for tc in res.tool_calls:
+                if dry_run:
+                    planned.append({"tool": tc["name"], "arguments": tc["arguments"]})
+                    output = {"ok": True, "dry_run": True, "would_call": tc["name"]}
+                else:
+                    output = execute_work_tool(cfg, crm, state, 0, tc, [])
+                llm_messages.append({"role": "tool", "tool_call_id": tc["id"],
+                                     "content": json.dumps(output, ensure_ascii=False)})
+            if total_in + total_out > int(limits["max_tokens_per_task"]):
+                final_text = "⚠️ Достигнут лимит токенов на задачу."
+                audit.log_agent_event(cfg["crm"]["db_path"], "token_limit", task_id=tid,
+                                      payload={"limit": limits["max_tokens_per_task"]})
+                break
+    except LLMError as e:
+        final_text = f"⚠️ LLM недоступен: {e}"
+
+    if dry_run:
+        print(f"[runtime] DRY-RUN задача #{tid} «{task.get('title', '')[:60]}»")
+        print("  план действий:", json.dumps(planned, ensure_ascii=False))
+        print("  финальный ответ:", (final_text or "")[:300])
+        audit.log_agent_event(cfg["crm"]["db_path"], "task_dry_run", task_id=tid,
+                              payload={"title": task.get("title", ""), "planned": planned},
+                              tokens_in=total_in, tokens_out=total_out, model=model,
+                              tool_calls_count=tool_count, cost_usd=0.0)
+        return True
+
+    if final_text:
+        try:
+            crm.comment_task(tid, "🤖 " + final_text[:1000])
+        except (RuntimeError, requests.RequestException):
+            pass
+    state.add_usage(total_in, total_out, total_cost)
+    audit.log_agent_event(cfg["crm"]["db_path"], "task_executed", task_id=tid,
+                          payload={"tools": tool_count},
+                          tokens_in=total_in, tokens_out=total_out, model=model,
+                          tool_calls_count=tool_count, cost_usd=total_cost)
+    print(f"[runtime] задача #{tid} обработана: tokens={total_in}/{total_out} "
+          f"cost=${total_cost:.6f} tools={tool_count}")
+    return True
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Agent runtime (Второй мозг)")
     ap.add_argument("--config", default=str(RUNTIME_DIR / "config.yaml"))
-    ap.add_argument("--once", action="store_true", help="один цикл и выход")
+    ap.add_argument("--tasks", action="store_true",
+                    help="режим исполнения задач CRM (assigned/queue)")
+    ap.add_argument("--once", action="store_true",
+                    help="один цикл: одна задача (--tasks) или один опрос чата")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="без реального OpenAI и без изменений CRM (в режиме --tasks)")
     ap.add_argument("--mock", action="store_true", help="заглушка LLM (без API-ключей)")
     ap.add_argument("--interval", type=int, default=0, help="интервал опроса, сек")
     args = ap.parse_args()
@@ -473,13 +578,29 @@ def main() -> None:
     pw_env = cfg["crm"].get("agent_password_env", "CRM_AGENT_PASSWORD")
     password = os.environ.get(pw_env, "") or "agent123"
     crm.login(cfg["crm"]["agent_user"], password)
-    llm = LLMClient(pricing=cfg.get("pricing_usd_per_1m", {}), mock=args.mock)
+    llm = LLMClient(pricing=cfg.get("pricing_usd_per_1m", {}),
+                    mock=(args.mock or args.dry_run))
     state = State(cfg["runtime"]["state_dir"])
     interval = args.interval or int(cfg["runtime"].get("poll_interval_sec", 3))
+
+    if args.tasks:
+        assigned = cfg.get("execution", {}).get("assigned_status", "queue")
+        t_interval = args.interval or int(cfg.get("execution", {}).get("poll_interval_sec", 5))
+        print(f"[runtime] режим задач: статус '{assigned}', dry_run={args.dry_run}, "
+              f"model={cfg['model_work']}, CRM={cfg['crm']['base_url']}")
+        while True:
+            try:
+                execute_task(cfg, crm, llm, state, dry_run=args.dry_run)
+            except requests.RequestException as e:
+                print(f"[runtime] сеть: {e}")
+            if args.once:
+                break
+            time.sleep(t_interval)
+        return
+
     print(f"[runtime] старт: CRM={cfg['crm']['base_url']} "
           f"models: learning={cfg['model_learning']}, work={cfg['model_work']} "
           f"mock={args.mock}")
-
     while True:
         try:
             process_pending(cfg, crm, llm, state)

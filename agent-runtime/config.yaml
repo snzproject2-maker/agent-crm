@@ -33,3 +33,6 @@ pricing_usd_per_1m:
     out: 4.0
 escalation:
   max_tool_calls_without_result: 3
+execution:
+  assigned_status: queue
+  poll_interval_sec: 5

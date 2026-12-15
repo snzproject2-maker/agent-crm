@@ -135,3 +135,35 @@ def build_work_messages(
     if not msgs or msgs[-1].get("content") != user_content:
         msgs.append({"role": "user", "content": user_content})
     return msgs
+
+
+SYSTEM_EXECUTION = """Ты — ИИ-исполнитель задач системы «Второй мозг».
+Ты получаешь задачу из CRM (назначена обучающемуся/проекту) и выполняешь её.
+
+Правила и границы:
+- Отвечай по-русски, по делу, кратко.
+- НЕ меняй настройки системы и НЕ трогай пользователей (users).
+- НЕ выходи за пределы каталога knowledge/.
+- Для справок используй list_knowledge.
+- Когда задача выполнена — переведи её в статус review через request_review
+  (с причиной/итогом). Промежуточные статусы — update_task (in_progress/review).
+- Завершённые задачи (done) не трогай.
+"""
+
+
+def build_execution_messages(task: dict, knowledge_root: str | Path) -> list[dict]:
+    """Контекст для исполнения одной задачи CRM: инструкция исполнителя,
+    база знаний (INDEX + до 3 релевантных файлов), описание задачи."""
+    title = str(task.get("title") or "")
+    desc = str(task.get("description") or "")
+    query = f"{title} {desc}"
+    system = SYSTEM_EXECUTION + "\n\nКонтекст базы знаний:\n" + knowledge_summary(knowledge_root)
+    rel = relevant_knowledge_files(knowledge_root, query)
+    if rel:
+        system += "\n\nРелевантные файлы knowledge/:\n" + "\n\n".join(
+            f"--- {path} ---\n{text}" for path, text in rel)
+    user = (f"Выполни задачу #{task.get('id')}: {title}\n\n"
+            f"Описание:\n{desc or '(пусто)'}\n\n"
+            f"Модуль: {task.get('module') or '—'}, урок: {task.get('lesson_num') or '—'}.\n"
+            f"После выполнения переведи задачу в review через request_review.")
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
