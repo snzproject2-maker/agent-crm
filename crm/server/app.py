@@ -10,6 +10,8 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import secrets
 import time
@@ -26,6 +28,11 @@ SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(SERVER_DIR, "crm.db")
 SECRET_PATH = os.path.join(SERVER_DIR, "secret.key")
 BOARD_PATH = os.path.join(BASE, "crm", "board.md")
+# --- векторный слой (этап 3.6): индекс — отдельный файл agent-brain/index.db ----
+KB_ROOT = os.path.join(BASE, "knowledge")
+KB_INDEX_DB = os.path.join(BASE, "agent-brain", "index.db")
+KB_REINDEX_LOG = os.path.join(BASE, "agent-brain", "reindex.log")
+RUNTIME_DIR = os.path.join(BASE, "agent-runtime")
 
 app = Flask(__name__)
 
@@ -1767,6 +1774,182 @@ def api_agent_events():
     q("INSERT INTO events(user_id, body, created) VALUES(?,?,?)",
       (u["id"], body[:4000], now()))
     return jsonify({"ok": True}), 201
+
+
+# --- knowledge: поиск, статистика, переиндексация (этап 3.6) -------------------
+# Векторы в crm.db НЕ хранятся. Индекс — отдельный файл agent-brain/index.db:
+# поиск/статистика читают его read-only (для поиска — через модули agent-runtime),
+# переиндексацию выполняет отдельный процесс (indexer.py --reindex).
+_KB_JOBS: dict[str, dict] = {}
+_KB_LAST_JOB: str | None = None
+_KB_JOBS_LOCK = threading.Lock()
+
+
+def _kb_read_stats() -> dict:
+    """Статистика индекса из agent-brain/index.db (read-only)."""
+    out = {"count": 0, "last_indexed": "", "model": "", "dim": 0, "size_mb": 0.0,
+           "stemmer": "", "exists": False}
+    if not os.path.exists(KB_INDEX_DB):
+        return out
+    out["exists"] = True
+    size = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = KB_INDEX_DB + suffix
+        if os.path.exists(p):
+            size += os.path.getsize(p)
+    out["size_mb"] = round(size / (1024 * 1024), 3)
+    try:
+        con = sqlite3.connect(f"file:{KB_INDEX_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            meta = {r[0]: r[1] for r in con.execute("SELECT key, value FROM index_meta")}
+            out["count"] = int(con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        out["error"] = str(e)
+        return out
+    out["last_indexed"] = meta.get("last_indexed", "")
+    out["model"] = meta.get("model", "")
+    try:
+        out["dim"] = int(meta.get("dim", 0) or 0)
+    except (TypeError, ValueError):
+        out["dim"] = 0
+    out["stemmer"] = meta.get("stemmer", "")
+    return out
+
+
+def _kb_job_public(job: dict) -> dict:
+    return {"job_id": job.get("job_id"), "status": job.get("status"),
+            "started": job.get("started"), "finished": job.get("finished"),
+            "returncode": job.get("returncode"), "summary": job.get("summary"),
+            "error": job.get("error", "")}
+
+
+def _kb_reindex_watcher(job_id: str, proc: "subprocess.Popen", log_path: str) -> None:
+    """Дождаться окончания indexer.py, разобрать итог и обновить статус задачи."""
+    rc = proc.wait()
+    summary = None
+    error = ""
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+        for ln in reversed(lines):
+            if ln.startswith("Итог:"):
+                try:
+                    summary = json.loads(ln.split("Итог:", 1)[1].strip())
+                except (ValueError, IndexError):
+                    summary = None
+                break
+        if rc != 0 and lines:
+            error = lines[-1][:500]
+    except OSError as e:
+        error = str(e)
+    with _KB_JOBS_LOCK:
+        job = _KB_JOBS.get(job_id)
+        if job is not None:
+            job["status"] = "done" if rc == 0 else "error"
+            job["returncode"] = rc
+            job["finished"] = now()
+            job["summary"] = summary
+            if rc != 0:
+                job["error"] = error or f"indexer вернул код {rc}"
+
+
+@app.route("/api/knowledge/stats", methods=["GET"])
+def api_knowledge_stats():
+    u, err, code = require_role()
+    if err:
+        return err, code
+    job = None
+    with _KB_JOBS_LOCK:
+        if _KB_LAST_JOB and _KB_LAST_JOB in _KB_JOBS:
+            job = _kb_job_public(_KB_JOBS[_KB_LAST_JOB])
+    return jsonify({"stats": _kb_read_stats(), "reindex": job})
+
+
+@app.route("/api/knowledge/search", methods=["POST"])
+def api_knowledge_search():
+    u, err, code = require_role("admin", "architect", "student")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    query = str(data.get("query") or "").strip()
+    if not query:
+        return jsonify({"error": "пустой запрос"}), 400
+    try:
+        k = max(1, min(int(data.get("k") or 5), 20))
+    except (TypeError, ValueError):
+        k = 5
+    if RUNTIME_DIR not in sys.path:
+        sys.path.insert(0, RUNTIME_DIR)
+    try:
+        import tools as runtime_tools
+        results = runtime_tools.search_knowledge(query, k, index_db_path=KB_INDEX_DB)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"поиск недоступен: {exc}"}), 500
+    return jsonify({"query": query, "k": k, "count": len(results), "results": results})
+
+
+@app.route("/api/knowledge/file", methods=["GET"])
+def api_knowledge_file():
+    u, err, code = require_role()
+    if err:
+        return err, code
+    path = request.args.get("path", "")
+    if RUNTIME_DIR not in sys.path:
+        sys.path.insert(0, RUNTIME_DIR)
+    try:
+        import tools as runtime_tools
+        content = runtime_tools.read_knowledge(path, knowledge_root=KB_ROOT)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    return jsonify({"path": path, "content": content})
+
+
+@app.route("/api/knowledge/reindex", methods=["POST"])
+def api_knowledge_reindex():
+    global _KB_LAST_JOB
+    u, err, code = require_role("admin")
+    if err:
+        return err, code
+    with _KB_JOBS_LOCK:
+        running = next((j for j in _KB_JOBS.values() if j["status"] == "running"), None)
+        if running:
+            return jsonify({"job_id": running["job_id"], "status": "running",
+                            "started": running["started"]}), 202
+
+    indexer = os.path.join(RUNTIME_DIR, "indexer.py")
+    if not os.path.exists(indexer):
+        return jsonify({"error": "indexer.py не найден (agent-runtime)"}), 500
+    try:
+        os.makedirs(os.path.dirname(KB_REINDEX_LOG), exist_ok=True)
+        job_id = ("reindex-" + datetime.now().strftime("%Y%m%d-%H%M%S") +
+                  "-" + secrets.token_hex(3))
+        started = now()
+        with open(KB_REINDEX_LOG, "a", encoding="utf-8") as logf:
+            logf.write(f"\n=== {job_id} start ({started}) ===\n")
+            logf.flush()
+            proc = subprocess.Popen(
+                [sys.executable, indexer, "--reindex"],
+                cwd=RUNTIME_DIR, stdin=subprocess.DEVNULL,
+                stdout=logf, stderr=subprocess.STDOUT)
+    except OSError as exc:
+        return jsonify({"error": f"не удалось запустить переиндексацию: {exc}"}), 500
+
+    job = {"job_id": job_id, "status": "running", "started": started,
+           "finished": "", "returncode": None, "summary": None, "error": "",
+           "user": u["username"]}
+    with _KB_JOBS_LOCK:
+        _KB_JOBS[job_id] = job
+        for old in list(_KB_JOBS):
+            if len(_KB_JOBS) > 10 and old != job_id and _KB_JOBS[old]["status"] != "running":
+                _KB_JOBS.pop(old, None)
+        _KB_LAST_JOB = job_id
+    threading.Thread(target=_kb_reindex_watcher, args=(job_id, proc, KB_REINDEX_LOG),
+                     daemon=True).start()
+    return jsonify({"job_id": job_id, "status": "running", "started": started}), 202
 
 
 # --- static --------------------------------------------------------------------

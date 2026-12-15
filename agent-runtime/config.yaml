@@ -48,3 +48,14 @@ escalation:
 execution:
   assigned_status: queue
   poll_interval_sec: 5
+
+# Векторный слой (этап 3): эмбеддинги, индекс, морфология
+embeddings:
+  model: text-embedding-3-small
+  dim: 1536
+  env_key: OPENAI_API_KEY
+  cost_per_1m_usd: 0.02
+index:
+  db_path: ../agent-brain/index.db
+morphology:
+  stemmer: russian

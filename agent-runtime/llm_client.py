@@ -218,6 +218,9 @@ class LLMClient:
         last_user = next((m.get("content", "") for m in reversed(messages)
                           if m.get("role") == "user"), "")
         has_tool_result = any(m.get("role") == "tool" for m in messages)
+        search_done = any(m.get("role") == "tool"
+                          and "mock_search" in str(m.get("tool_call_id") or "")
+                          for m in messages)
         tin = sum(len(str(m.get("content") or "")) for m in messages) // 4
         low = last_user.lower()
         if model.startswith(("o1", "claude")):
@@ -229,6 +232,16 @@ class LLMClient:
             content = "Не уверен в ответе — нужна эскалация."
             tout = len(content) // 4
             return LLMResult(content, [], model, tin, tout, self.cost(model, tin, tout))
+        if not has_tool_result and tools and "/search" in low:
+            # этап 3.5: поиск по базе знаний (mock)
+            m = re.search(r"/search\s+(.+)", last_user, re.S)
+            query = (m.group(1) if m else last_user).strip()
+            args = {"query": query[:300], "k": 5}
+            text = f"Ищу в базе знаний: {query[:80]}"
+            tout = len(text) // 4
+            return LLMResult(text, [{"id": "call_mock_search_1", "name": "search_knowledge",
+                                     "arguments": args}], model, tin, tout,
+                             self.cost(model, tin, tout))
         if not has_tool_result and tools and model != "gpt-4o-mini":
             m_exec = re.search(r"Выполни задачу #(\d+)", last_user)
             if m_exec:
@@ -254,14 +267,18 @@ class LLMClient:
                              self.cost(model, tin, tout))
         if has_tool_result:
             if model != "gpt-4o-mini":
-                content = "Готово (mock): действие выполнено."
+                content = ("Поиск по базе знаний выполнен (mock)." if search_done
+                           else "Готово (mock): действие выполнено.")
                 tout = len(content) // 4
                 return LLMResult(content, [], model, tin, tout, self.cost(model, tin, tout))
-        content = ("Разметка подготовлена и показана пользователю. Запись выполняется "
-                   "после подтверждения черновика в интерфейсе."
-                   if has_tool_result else
-                   f"Заглушка LLM (mock): получено «{last_user[:120]}». "
-                   f"Для загрузки книги напишите: загрузи книгу /ingest <slug>.")
+        if search_done:
+            content = "Поиск по базе знаний выполнен (mock)."
+        elif has_tool_result:
+            content = ("Разметка подготовлена и показана пользователю. Запись выполняется "
+                       "после подтверждения черновика в интерфейсе.")
+        else:
+            content = (f"Заглушка LLM (mock): получено «{last_user[:120]}». "
+                       f"Для загрузки книги напишите: загрузи книгу /ingest <slug>.")
         tout = len(content) // 4
         return LLMResult(content, [], model, tin, tout, self.cost(model, tin, tout))
 

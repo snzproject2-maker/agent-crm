@@ -1,4 +1,9 @@
-"""Сборка контекста для LLM (без векторного поиска — INDEX + список книг)."""
+"""Сборка контекста для LLM: промпт + INDEX + релевантные фрагменты (поиск, этап 3.5).
+
+Релевантные фрагменты knowledge/ подбираются гибридным поиском
+(``tools.search_knowledge``: FTS + вектор, RRF). Если поиск ничего не нашёл
+(или индекса ещё нет) — остаётся только INDEX.md из ``knowledge_summary``.
+"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,7 +13,8 @@ SYSTEM_LEARNING = """Ты — ИИ-ассистент режима «Обуче�
 
 Правила:
 - Отвечай по-русски, кратко и по делу.
-- Для просмотра базы знаний используй инструмент list_knowledge.
+- Для поиска по базе знаний используй search_knowledge (гибридный поиск: точные
+  термины + смысл); прочитать файл целиком — read_knowledge; список файлов — list_knowledge.
 - Когда пользователь просит загрузить книгу/материал — сформируй разметку
   глав через propose_ingestion (ничего не записывается до подтверждения
   пользователем в интерфейсе).
@@ -32,15 +38,50 @@ def knowledge_summary(knowledge_root: str | Path, max_chars: int = 1500) -> str:
     return "\n\n".join(parts)
 
 
+def knowledge_fragments(query: str, knowledge_root: str | Path, *,
+                        k: int = 4, index_db_path: str | Path | None = None) -> str:
+    """Блок релевантных фрагментов knowledge/ через search_knowledge (этап 3.5).
+
+    Возвращает текст с чанками (path / chapter / score / content) или пустую
+    строку, если поиск ничего не нашёл (тогда остаётся fallback — INDEX.md).
+    """
+    query = (query or "").strip()
+    if not query:
+        return ""
+    try:
+        import tools
+        hits = tools.search_knowledge(query, k, index_db_path=index_db_path)
+    except Exception as exc:  # noqa: BLE001 — поиск не должен ломать сборку контекста
+        print(f"[context] search_knowledge недоступен: {exc}")
+        hits = []
+    if not hits:
+        return ""
+    parts: list[str] = []
+    for h in hits:
+        title = str(h.get("path") or "")
+        chapter = str(h.get("chapter") or "")
+        if chapter:
+            title += f" [{chapter}]"
+        score = float(h.get("score") or 0.0)
+        parts.append(f"--- {title} (score {score:.3f}) ---\n{h.get('content', '')}")
+    return "\n\n".join(parts)
+
+
 def build_learning_messages(
     user_content: str,
     history: list[dict],
     knowledge_root: str | Path,
+    *,
+    index_db_path: str | Path | None = None,
 ) -> list[dict]:
     """messages для LLM: system + последние сообщения + текущее сообщение."""
-    msgs: list[dict] = [{"role": "system",
-                         "content": SYSTEM_LEARNING + "\n\nКонтекст базы:\n"
-                                    + knowledge_summary(knowledge_root)}]
+    system = (SYSTEM_LEARNING + "\n\nКонтекст базы:\n"
+              + knowledge_summary(knowledge_root))
+    frags = knowledge_fragments(user_content, knowledge_root, k=4,
+                                index_db_path=index_db_path)
+    if frags:
+        system += "\n\nРелевантные фрагменты knowledge/:\n" + frags
+    msgs: list[dict] = [{"role": "system", "content": system}]
     tail = [m for m in history if m.get("role") in ("user", "assistant")][-10:]
     for m in tail:
         role = m["role"]
@@ -61,6 +102,8 @@ SYSTEM_WORK = """Ты — ИИ-ассистент режима «Работа» 
 - Отвечай по-русски, кратко и по делу.
 - НЕ меняй настройки системы и НЕ трогай пользователей (users).
 - НЕ выходи за пределы каталога knowledge/.
+- Для справок по базе знаний используй search_knowledge (гибридный поиск: точные
+  термины + смысл) и read_knowledge (файл целиком); список файлов — list_knowledge.
 - Знания из диалога оформляй через propose_knowledge (файлы типов rule/principle/tool);
   запись произойдёт только после подтверждения пользователем.
 - Задачи обновляй через update_task (статусы in_progress/review) и request_review;
@@ -71,8 +114,11 @@ SYSTEM_WORK = """Ты — ИИ-ассистент режима «Работа» 
 
 def relevant_knowledge_files(knowledge_root: str | Path, query: str,
                              limit: int = 3, max_chars: int = 1200) -> list[tuple[str, str]]:
-    """До `limit` файлов из knowledge/, релевантных запросу (без векторного поиска,
-    простое совпадение слов)."""
+    """До `limit` файлов из knowledge/, релевантных запросу (простое совпадение слов).
+
+    Устаревшая эвристика (до этапа 3.5); оставлена как публичная функция.
+    В сборке контекста теперь используется :func:`knowledge_fragments`.
+    """
     root = Path(knowledge_root)
     words = [w.lower() for w in __import__("re").findall(r"[\wа-яё]{4,}", query or "")]
     if not words:
@@ -116,14 +162,16 @@ def build_work_messages(
     history: list[dict],
     knowledge_root: str | Path,
     tasks: list[dict] | None = None,
+    *,
+    index_db_path: str | Path | None = None,
 ) -> list[dict]:
-    """messages для профиля work: system (границы + база + релевантные файлы +
+    """messages для профиля work: system (границы + база + релевантные фрагменты +
     контекст задач) + история + текущее сообщение."""
     system = SYSTEM_WORK + "\n\nКонтекст базы знаний:\n" + knowledge_summary(knowledge_root)
-    rel = relevant_knowledge_files(knowledge_root, user_content)
-    if rel:
-        system += "\n\nРелевантные файлы knowledge/:\n" + "\n\n".join(
-            f"--- {path} ---\n{text}" for path, text in rel)
+    frags = knowledge_fragments(user_content, knowledge_root, k=4,
+                                index_db_path=index_db_path)
+    if frags:
+        system += "\n\nРелевантные фрагменты knowledge/:\n" + frags
     if tasks is not None:
         system += "\n\nТекущие задачи CRM:\n" + tasks_compact(tasks)
     msgs: list[dict] = [{"role": "system", "content": system}]
@@ -144,24 +192,26 @@ SYSTEM_EXECUTION = """Ты — ИИ-исполнитель задач систе
 - Отвечай по-русски, по делу, кратко.
 - НЕ меняй настройки системы и НЕ трогай пользователей (users).
 - НЕ выходи за пределы каталога knowledge/.
-- Для справок используй list_knowledge.
+- Для справок используй search_knowledge (гибридный поиск по базе знаний: точные
+  термины + смысл) и read_knowledge (файл целиком); список файлов — list_knowledge.
 - Когда задача выполнена — переведи её в статус review через request_review
   (с причиной/итогом). Промежуточные статусы — update_task (in_progress/review).
 - Завершённые задачи (done) не трогай.
 """
 
 
-def build_execution_messages(task: dict, knowledge_root: str | Path) -> list[dict]:
+def build_execution_messages(task: dict, knowledge_root: str | Path, *,
+                             index_db_path: str | Path | None = None) -> list[dict]:
     """Контекст для исполнения одной задачи CRM: инструкция исполнителя,
-    база знаний (INDEX + до 3 релевантных файлов), описание задачи."""
+    база знаний (INDEX + релевантные фрагменты по поиску), описание задачи."""
     title = str(task.get("title") or "")
     desc = str(task.get("description") or "")
     query = f"{title} {desc}"
     system = SYSTEM_EXECUTION + "\n\nКонтекст базы знаний:\n" + knowledge_summary(knowledge_root)
-    rel = relevant_knowledge_files(knowledge_root, query)
-    if rel:
-        system += "\n\nРелевантные файлы knowledge/:\n" + "\n\n".join(
-            f"--- {path} ---\n{text}" for path, text in rel)
+    frags = knowledge_fragments(query, knowledge_root, k=4,
+                                index_db_path=index_db_path)
+    if frags:
+        system += "\n\nРелевантные фрагменты knowledge/:\n" + frags
     user = (f"Выполни задачу #{task.get('id')}: {title}\n\n"
             f"Описание:\n{desc or '(пусто)'}\n\n"
             f"Модуль: {task.get('module') or '—'}, урок: {task.get('lesson_num') or '—'}.\n"

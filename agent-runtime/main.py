@@ -37,6 +37,11 @@ def load_config(path: Path) -> dict:
     cfg["crm"]["db_path"] = str((base / cfg["crm"]["db_path"]).resolve())
     cfg["knowledge"]["root"] = str((base / cfg["knowledge"]["root"]).resolve())
     cfg["runtime"]["state_dir"] = str((base / cfg["runtime"]["state_dir"]).resolve())
+    # этап 3.5: путь к векторному индексу (agent-brain/index.db)
+    idx = cfg.get("index") or {}
+    cfg["index"] = dict(idx)
+    cfg["index"]["db_path"] = str(
+        (base / idx.get("db_path", "../agent-brain/index.db")).resolve())
     return cfg
 
 
@@ -147,6 +152,44 @@ class State:
 
 
 # --- исполнение инструментов -------------------------------------------------------
+def _execute_search_knowledge(cfg: dict, sid: int, args: dict) -> dict:
+    """search_knowledge (этап 3.5): гибридный поиск + аудит [agent] каждого вызова."""
+    query = str(args.get("query") or "").strip()
+    try:
+        k = int(args.get("k") or 5)
+    except (TypeError, ValueError):
+        k = 5
+    t0 = time.monotonic()
+    items: list[dict] = []
+    error = ""
+    try:
+        items = tools.search_knowledge(
+            query, k, index_db_path=(cfg.get("index") or {}).get("db_path"))
+    except Exception as exc:  # noqa: BLE001
+        error = str(exc)
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    try:
+        audit.log_agent_event(
+            cfg["crm"]["db_path"], "search_knowledge", session_id=sid,
+            payload={"query": query, "k": k, "returned_count": len(items),
+                     "duration_ms": duration_ms})
+    except Exception:  # noqa: BLE001 — аудит не должен ронять инструмент
+        pass
+    if error:
+        return {"ok": False, "error": error}
+    return {"ok": True, "items": items, "count": len(items)}
+
+
+def _execute_read_knowledge(cfg: dict, args: dict) -> dict:
+    """read_knowledge (этап 3.5): чтение файла knowledge/ (whitelist .md)."""
+    path = str(args.get("path") or "")
+    try:
+        content = tools.read_knowledge(path, knowledge_root=cfg["knowledge"]["root"])
+    except (ValueError, FileNotFoundError) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "path": path, "content": content}
+
+
 def execute_learning_tool(cfg: dict, state: State, sid: int,
                           tc: dict, draft_cards: list[dict]) -> dict:
     name = tc.get("name", "")
@@ -155,6 +198,10 @@ def execute_learning_tool(cfg: dict, state: State, sid: int,
     if name == "list_knowledge":
         return {"items": tools.list_knowledge(kroot, type=args.get("type"),
                                               query=args.get("query"))}
+    if name == "search_knowledge":
+        return _execute_search_knowledge(cfg, sid, args)
+    if name == "read_knowledge":
+        return _execute_read_knowledge(cfg, args)
     if name == "propose_ingestion":
         try:
             res = tools.propose_ingestion(args.get("book_slug", ""),
@@ -187,6 +234,10 @@ def execute_work_tool(cfg: dict, crm: CrmClient, state: State, sid: int,
     if name == "list_knowledge":
         return {"items": tools.list_knowledge(kroot, type=args.get("type"),
                                               query=args.get("query"))}
+    if name == "search_knowledge":
+        return _execute_search_knowledge(cfg, sid, args)
+    if name == "read_knowledge":
+        return _execute_read_knowledge(cfg, args)
     if name == "propose_knowledge":
         try:
             res = tools.propose_knowledge(args.get("files") or [])
@@ -347,16 +398,19 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
             continue
 
         history = crm.session_messages(sid, after=0)
+        idx_db = (cfg.get("index") or {}).get("db_path")
         if mode == "learning":
             messages = context_builder.build_learning_messages(
-                item["content"], history, cfg["knowledge"]["root"])
+                item["content"], history, cfg["knowledge"]["root"],
+                index_db_path=idx_db)
         else:
             try:
                 task_rows = crm.tasks()
             except requests.RequestException:
                 task_rows = None
             messages = context_builder.build_work_messages(
-                item["content"], history, cfg["knowledge"]["root"], tasks=task_rows)
+                item["content"], history, cfg["knowledge"]["root"], tasks=task_rows,
+                index_db_path=idx_db)
         llm_messages: list[dict] = list(messages)
 
         total_in = total_out = 0
@@ -542,7 +596,9 @@ def execute_task(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
             print("[runtime] дневной лимит стоимости достигнут — задача не взята")
             return True
 
-    llm_messages = context_builder.build_execution_messages(task, cfg["knowledge"]["root"])
+    llm_messages = context_builder.build_execution_messages(
+        task, cfg["knowledge"]["root"],
+        index_db_path=(cfg.get("index") or {}).get("db_path"))
     model = role_model(cfg, "architect", cfg["model_work"])
     route = model_route(model)
     total_in = total_out = tool_count = 0

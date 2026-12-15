@@ -1,5 +1,8 @@
 # Зависимости рантайма (Python 3.10+)
 requests>=2.31
 PyYAML>=6.0
+# Векторный слой (этап 3): sqlite-vec (vec0 в SQLite) + pystemmer (Snowball-морфология)
+sqlite-vec>=0.1.6
+pystemmer>=2.2
 # SDK провайдеров не требуются: HTTP-клиент LLM реализован на requests
 # (при желании можно добавить openai/anthropic — llm_client их не использует)

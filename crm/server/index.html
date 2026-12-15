@@ -80,6 +80,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
     <a data-s="board" onclick="show('board')">📋 Доска задач</a>
     <a data-s="course" onclick="show('course')">📚 Курс</a>
     <a data-s="help" onclick="show('help')">❓ Памятка</a>
+    <a data-s="knowledge" onclick="show('knowledge')">📖 База знаний</a>
     <a data-s="questions" onclick="show('questions')">💬 Вопросы <span id="qBadge" style="background:var(--red);color:#fff;border-radius:999px;padding:0 7px;font-size:11px;margin-left:4px" class="hidden"></span></a>
     <a data-s="users" onclick="show('users')">👥 Пользователи</a>
     <a data-s="settings" onclick="show('settings')">⚙ Настройки</a>
@@ -144,6 +145,33 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
           </div>
         </div>
         <div style="margin-top:10px"><button class="btn sm" id="helpEditBtn" onclick="editHelp()">✎ Править</button></div>
+      </div>
+    </section>
+
+    <section id="scr-knowledge" class="hidden">
+      <div class="top"><h1>База знаний</h1></div>
+      <div class="card">
+        <h3>Индекс знаний</h3>
+        <div id="kbStats" class="sub">загрузка…</div>
+        <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn sm" id="kbReindexBtn" onclick="kbReindex()">⟳ Переиндексировать</button>
+          <span id="kbReindexStatus" class="sub"></span>
+        </div>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <form class="inline" onsubmit="kbSearch();return false" style="margin-bottom:8px">
+          <input id="kbQuery" placeholder="Поиск по базе знаний…" style="flex:1;min-width:280px">
+          <input id="kbK" type="number" value="5" min="1" max="20" style="width:70px" title="сколько фрагментов">
+          <button class="btn primary" type="submit">Найти</button>
+        </form>
+        <div id="kbResults"><p class="sub">Введите запрос — поиск гибридный: точные термины + смысл.</p></div>
+      </div>
+      <div class="card hidden" id="kbFileCard" style="margin-top:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <h3 id="kbFileTitle"></h3>
+          <button class="btn sm" onclick="document.getElementById('kbFileCard').classList.add('hidden')">✕</button>
+        </div>
+        <pre id="kbFileContent" style="white-space:pre-wrap;font-family:monospace;font-size:12px;max-height:60vh;overflow:auto"></pre>
       </div>
     </section>
 
@@ -328,7 +356,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
 </div>
 
 <script>
-let ME=null, TASKS=[], USERS=[], COURSE=[], QUESTIONS=[];
+let ME=null, TASKS=[], USERS=[], COURSE=[], QUESTIONS=[], KB_POLL=null;
 const STATUS={queue:'Очередь',in_progress:'В работе',review:'На проверке',done:'Готово'};
 const api=(path,opts={})=>fetch('/api'+path,{headers:{'Content-Type':'application/json'},...opts})
   .then(async r=>{const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j;});
@@ -363,7 +391,7 @@ function show(name){
   document.querySelectorAll('main section').forEach(s=>s.classList.add('hidden'));
   document.getElementById('scr-'+name).classList.remove('hidden');
   if(chatES){chatES.close();chatES=null;}
-  ({dashboard:loadDashboard,board:loadBoard,chat:loadChat,course:loadCourse,help:loadHelp,questions:loadQuestions,users:loadUsers,settings:loadSettings}[name])();
+  ({dashboard:loadDashboard,board:loadBoard,chat:loadChat,course:loadCourse,help:loadHelp,knowledge:loadKnowledge,questions:loadQuestions,users:loadUsers,settings:loadSettings}[name])();
 }
 function loadDashboard(){
   api('/dashboard').then(d=>{
@@ -979,6 +1007,65 @@ function confirmDraft(draftId, decision){
 document.getElementById('courseStudent')&&(document.getElementById('courseStudent').outerHTML='<span id="courseStudent"></span>');
 document.getElementById('courseStudent').innerHTML='';
 api('/me').then(j=>{if(j.user){ME=j.user;enter();}}).catch(()=>{});
+
+// --- База знаний (этап 3.6): статус индекса, поиск, просмотр файла, реиндекс ----
+const escHtml=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+function loadKnowledge(){
+  const btn=document.getElementById('kbReindexBtn');
+  btn.style.display=(ME&&ME.role==='admin')?'':'none';
+  api('/knowledge/stats').then(j=>{
+    const s=j.stats||{};
+    document.getElementById('kbStats').innerHTML=
+      (s.exists===false?'<span class="pill amber">индекса ещё нет</span> · ':'')+
+      `фрагментов: <b>${s.count??0}</b> · обновлён: <b>${escHtml(s.last_indexed||'—')}</b> · `+
+      `модель: ${escHtml(s.model||'—')} · размерность: ${s.dim||'—'} · `+
+      `стеммер: ${escHtml(s.stemmer||'—')} · ${s.size_mb??0} МБ`;
+    const job=j.reindex, st=document.getElementById('kbReindexStatus');
+    if(job){
+      if(job.status==='running'){
+        st.textContent='⏳ переиндексация запущена: '+job.job_id+' ('+(job.started||'')+')';
+      } else if(job.status==='done'){
+        st.textContent='✅ переиндексация завершена: '+(job.summary?
+          `файлов ${job.summary.files}, чанков ${job.summary.chunks}, токенов ${job.summary.tokens}, $${job.summary.cost_usd}`:'ok');
+      } else {
+        st.textContent='⚠️ ошибка переиндексации: '+escHtml(job.error||('код '+job.returncode));
+      }
+    }
+    const running=job&&job.status==='running';
+    if(running){ if(!KB_POLL)KB_POLL=setInterval(loadKnowledge,1500); }
+    else if(KB_POLL){ clearInterval(KB_POLL); KB_POLL=null; }
+  }).catch(alertErr);
+}
+function kbSearch(){
+  const query=document.getElementById('kbQuery').value.trim();
+  if(!query)return;
+  const k=Number(document.getElementById('kbK').value)||5;
+  const box=document.getElementById('kbResults');
+  box.innerHTML='<p class="sub">Ищу…</p>';
+  api('/knowledge/search',{method:'POST',body:JSON.stringify({query,k})}).then(j=>{
+    if(!j.results||!j.results.length){ box.innerHTML='<p class="sub">Ничего не найдено</p>'; return; }
+    box.innerHTML=j.results.map(r=>`
+      <div class="tcard">
+        <div class="t"><a onclick="kbOpenFile('${escHtml(r.path).replace(/'/g,'&#39;')}')" style="cursor:pointer;color:var(--accent)">${escHtml(r.path)}</a>
+          ${r.chapter?`<span class="pill blue">${escHtml(r.chapter)}</span>`:''}</div>
+        <div class="meta">score ${Number(r.score||0).toFixed(4)} · источник: ${escHtml(r.source||'')}</div>
+        <div style="margin-top:6px;white-space:pre-wrap">${escHtml(r.content||'')}</div>
+      </div>`).join('');
+  }).catch(alertErr);
+}
+function kbOpenFile(path){
+  api('/knowledge/file?path='+encodeURIComponent(path)).then(j=>{
+    document.getElementById('kbFileTitle').textContent=j.path;
+    document.getElementById('kbFileContent').textContent=j.content||'';
+    document.getElementById('kbFileCard').classList.remove('hidden');
+  }).catch(alertErr);
+}
+function kbReindex(){
+  api('/knowledge/reindex',{method:'POST'}).then(j=>{
+    document.getElementById('kbReindexStatus').textContent='запущено: '+j.job_id+' ('+j.status+')';
+    loadKnowledge();
+  }).catch(alertErr);
+}
 </script>
 </body>
 </html>

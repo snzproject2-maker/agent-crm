@@ -17,3 +17,6 @@ crm/server/crm.db-*
 
 # runtime state
 agent-runtime/state/
+
+# vector index (derived, не коммитить: index.db + -wal/-shm)
+agent-brain/index.db*

@@ -7,6 +7,42 @@ import subprocess
 from datetime import date
 from pathlib import Path
 
+# --- этап 3.5: инструменты векторного поиска по базе знаний -------------------------
+SEARCH_KNOWLEDGE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search_knowledge",
+        "description": "Гибридный поиск по базе знаний knowledge/ (точные термины + смысл, "
+                       "RRF). Возвращает релевантные фрагменты с метаданными "
+                       "(path, chapter, content, score). Используй для справок.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "поисковый запрос"},
+                "k": {"type": "integer", "description": "сколько фрагментов вернуть (по умолчанию 5)"},
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+READ_KNOWLEDGE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_knowledge",
+        "description": "Прочитать файл knowledge/ целиком (только .md внутри knowledge/, "
+                       "путь относительный, без выхода за пределы каталога).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string",
+                         "description": "путь относительно knowledge/, например rules/seysmicheskiy-shov.md"},
+            },
+            "required": ["path"],
+        },
+    },
+}
+
 LEARNING_TOOLS = [
     {
         "type": "function",
@@ -75,6 +111,8 @@ LEARNING_TOOLS = [
             },
         },
     },
+    SEARCH_KNOWLEDGE_TOOL,
+    READ_KNOWLEDGE_TOOL,
 ]
 
 
@@ -316,6 +354,8 @@ WORK_TOOLS = [
             },
         },
     },
+    SEARCH_KNOWLEDGE_TOOL,
+    READ_KNOWLEDGE_TOOL,
 ]
 
 WORK_FOLDERS = {"rule": "rules", "principle": "principles", "tool": "tools"}
@@ -425,3 +465,109 @@ def finalize_work_knowledge(knowledge_root: str | Path, files: list[dict],
               (f", коммит `{commit}`" if commit else ", коммит не создан") +
               (f". Правка пользователя учтена: «{edits[:120]}»" if edits else "") + ".")
     return {"ok": True, "files": written, "commit": commit, "report": report}
+
+
+# --- этап 3.5: векторный поиск по базе знаний -------------------------------------
+
+def _runtime_config() -> dict:
+    """Ленивая загрузка config.yaml (пути индекса/эмбеддингов по умолчанию)."""
+    try:
+        from indexer import load_config
+        return load_config()
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _default_knowledge_root() -> Path:
+    cfg = _runtime_config()
+    if cfg.get("knowledge_root"):
+        return Path(cfg["knowledge_root"])
+    return Path(__file__).resolve().parent.parent / "knowledge"
+
+
+def _default_index_db_path() -> Path:
+    cfg = _runtime_config()
+    if cfg.get("index_db_path"):
+        return Path(cfg["index_db_path"])
+    return Path(__file__).resolve().parent.parent / "agent-brain" / "index.db"
+
+
+def search_knowledge(query: str, k: int = 5, *,
+                     index_db_path: str | Path | None = None,
+                     embedding_client=None) -> list[dict]:
+    """Гибридный поиск по базе знаний (вектор + FTS, RRF k_const=60).
+
+    Возвращает список словарей с метаданными: chunk_id, path, chapter, content,
+    score, source (fts|vec|both), book_slug.
+    Индекс производный (agent-brain/index.db); если индекса нет — [].
+    При недоступности эмбеддингов (нет ключа/сеть) — fallback на FTS-плечо.
+    """
+    query = (query or "").strip()
+    if not query:
+        return []
+    try:
+        k = max(1, int(k))
+    except (TypeError, ValueError):
+        k = 5
+    db = Path(index_db_path) if index_db_path else _default_index_db_path()
+    if not db.exists():
+        return []
+
+    from vector_store import SQLiteVecStore
+    results = []
+    with SQLiteVecStore(db) as store:
+        if not store.stats().get("count"):
+            return []
+        qvec = None
+        if embedding_client is None:
+            try:
+                cfg = _runtime_config()
+                from embeddings import EmbeddingClient
+                embedding_client = EmbeddingClient.from_config(cfg)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[tools] search_knowledge: эмбеддинги недоступны ({exc}); "
+                      f"fallback на FTS")
+        if embedding_client is not None:
+            try:
+                qvec = embedding_client.embed([query])[0]
+            except Exception as exc:  # noqa: BLE001
+                print(f"[tools] search_knowledge: эмбеддинг запроса не получен ({exc}); "
+                      f"fallback на FTS")
+        if qvec is not None:
+            try:
+                results = store.search_hybrid(query, qvec, k)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[tools] search_knowledge: гибридный поиск не удался ({exc}); "
+                      f"fallback на FTS")
+                results = store.search_fts(query, k)
+        else:
+            results = store.search_fts(query, k)
+    return [
+        {"chunk_id": r.chunk_id, "path": r.path, "chapter": r.chapter,
+         "content": r.content, "score": r.score, "source": r.source,
+         "book_slug": r.book_slug}
+        for r in results
+    ]
+
+
+def read_knowledge(path: str, *, knowledge_root: str | Path | None = None) -> str:
+    """Прочитать файл knowledge/ целиком (whitelist: только .md внутри knowledge/).
+
+    Путь относительный, без выхода за пределы knowledge/ (никаких ``../``,
+    абсолютных путей и не-.md файлов). Бросает ValueError/FileNotFoundError.
+    """
+    root = Path(knowledge_root) if knowledge_root else _default_knowledge_root()
+    root = root.resolve()
+    raw = str(path or "").strip().replace("\\", "/")
+    if not raw:
+        raise ValueError("пустой путь")
+    if raw.startswith(("/", "~")) or Path(raw).is_absolute():
+        raise ValueError("разрешены только относительные пути внутри knowledge/")
+    candidate = (root / raw).resolve()
+    if not candidate.is_relative_to(root):
+        raise ValueError("путь выходит за пределы knowledge/")
+    if candidate.suffix.lower() != ".md":
+        raise ValueError("разрешены только .md файлы knowledge/")
+    if not candidate.is_file():
+        raise FileNotFoundError(f"файл не найден в knowledge/: {raw}")
+    return candidate.read_text(encoding="utf-8")
