@@ -51,6 +51,12 @@ class LLMClient:
             return self._anthropic(messages, tools, model)
         return self._openai(messages, tools, model)
 
+    # --- escalation (этап 2.3) ---------------------------------------------
+    def escalate(self, messages: list[dict], model: str) -> LLMResult:
+        """Вызов escalation-модели (o1 / claude) без инструментов —
+        углублённый ответ по уже собранному контексту."""
+        return self.chat(messages, tools=None, model=model)
+
     # --- HTTP с ретраями ---------------------------------------------------
     def _post(self, url: str, headers: dict, body: dict) -> dict:
         last: Exception | str = ""
@@ -144,6 +150,15 @@ class LLMClient:
         has_tool_result = any(m.get("role") == "tool" for m in messages)
         tin = sum(len(str(m.get("content") or "")) for m in messages) // 4
         low = last_user.lower()
+        if model.startswith(("o1", "claude")):
+            content = (f"Эскалация ({model}, mock): углублённый ответ на "
+                       f"«{last_user[:90]}».")
+            tout = len(content) // 4
+            return LLMResult(content, [], model, tin, tout, self.cost(model, tin, tout))
+        if "/unsure" in low:
+            content = "Не уверен в ответе — нужна эскалация."
+            tout = len(content) // 4
+            return LLMResult(content, [], model, tin, tout, self.cost(model, tin, tout))
         if not has_tool_result and tools and model != "gpt-4o-mini":
             return self._mock_work(last_user, low, model, tin, tools)
         if not has_tool_result and tools and any(k in low for k in

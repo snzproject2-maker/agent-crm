@@ -2,6 +2,7 @@
 
 Этап 2.1: скелет рантайма + профиль **learning** (ingestion книг, модель gpt-4o-mini).
 Этап 2.2: профиль **work** (знания из диалога + задачи CRM, модель gpt-4o).
+Этап 2.3: **escalation** — повышение до o1/Claude по триггерам.
 
 ## Структура
 
@@ -75,3 +76,17 @@ python3 main.py --once         # один цикл и выход
    knowledge/ (по совпадению слов) + сводка текущих задач CRM.
 4. Все действия (chat_reply, update_task, request_review, knowledge_finalized)
    пишутся в `events` с тегом `[agent]`, токенами и стоимостью.
+
+## Escalation (этап 2.3)
+
+Триггеры (`detect_escalation` в `main.py`):
+- `unsure` — ответ основной модели содержит «не уверен / затрудняюсь / uncertain / not sure»;
+- `priority_high` — в сообщении пользователя «priority: high / приоритет: высокий / срочно / #high»;
+- `review_rejected` — «отклонён / на доработку / /reject»;
+- `long_tool_chain` — число вызовов инструментов > `escalation.max_tool_calls_without_result` (по умолчанию 3).
+
+Модель escalation берётся из таблицы `llm_roles` CRM (роль `escalation`, например `o1`
+или `claude-*`; фолбэк — `model_escalation` из `config.yaml`). Вызов — `llm_client.escalate()`
+(без инструментов, по уже собранному контексту). В `events` пишется:
+`[agent] escalation session=… model=<модель> tokens_in=… cost_usd=… payload={"reason": "<триггер>", "from_model": "…", "to_model": "…"}`.
+Без триггера используется модель профиля по умолчанию (learning gpt-4o-mini / work gpt-4o).

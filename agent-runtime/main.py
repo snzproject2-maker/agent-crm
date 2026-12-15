@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -231,6 +232,43 @@ def execute_work_tool(cfg: dict, crm: CrmClient, state: State, sid: int,
     return {"ok": False, "error": f"неизвестный инструмент: {name}"}
 
 
+# --- escalation (этап 2.3) ---------------------------------------------------------
+UNSURE_MARKERS = ("не уверен", "не знаю точно", "затрудняюсь", "не могу быть уверен",
+                  "uncertain", "not sure")
+REJECTED_MARKERS = ("отклонен", "отклонён", "отклонил", "на доработк", "/reject")
+HIGH_PRIORITY_MARKERS = ("priority: high", "приоритет: высокий", "срочно", "#high")
+
+
+def get_escalation_model(cfg: dict) -> str:
+    """Модель escalation из llm_roles CRM (o1 или Claude), фолбэк — config.yaml."""
+    try:
+        con = sqlite3.connect(cfg["crm"]["db_path"], timeout=5)
+        row = con.execute("SELECT model FROM llm_roles WHERE role='escalation'").fetchone()
+        con.close()
+        if row and row[0]:
+            return str(row[0])
+    except sqlite3.Error:
+        pass
+    return str(cfg.get("model_escalation", "o1"))
+
+
+def detect_escalation(user_content: str, reply_text: str, tool_count: int,
+                      max_chain: int) -> str | None:
+    """Триггеры escalation: «не уверен» / review отклонён / priority high /
+    длинная цепочка tool-calls без результата (> N)."""
+    low_reply = (reply_text or "").lower()
+    if any(k in low_reply for k in UNSURE_MARKERS):
+        return "unsure"
+    low_user = (user_content or "").lower()
+    if any(k in low_user for k in HIGH_PRIORITY_MARKERS):
+        return "priority_high"
+    if any(k in low_user for k in REJECTED_MARKERS):
+        return "review_rejected"
+    if tool_count > max_chain:
+        return "long_tool_chain"
+    return None
+
+
 # --- обработка сообщений -----------------------------------------------------------
 def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                  mode: str) -> None:
@@ -318,6 +356,30 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
 
         if not final_text:
             final_text = "(пустой ответ агента)"
+        max_chain = int(cfg.get("escalation", {}).get("max_tool_calls_without_result", 3))
+        esc_reason = None
+        if not final_text.startswith("⚠️"):
+            esc_reason = detect_escalation(item["content"], final_text, tool_count, max_chain)
+        if esc_reason:
+            esc_model = get_escalation_model(cfg)
+            try:
+                esc_res = llm.escalate(llm_messages, model=esc_model)
+                total_in += esc_res.tokens_in
+                total_out += esc_res.tokens_out
+                total_cost += esc_res.cost_usd
+                if esc_res.content:
+                    final_text = esc_res.content
+                audit.log_agent_event(cfg["crm"]["db_path"], "escalation", session_id=sid,
+                                      payload={"reason": esc_reason, "from_model": model,
+                                               "to_model": esc_model},
+                                      tokens_in=esc_res.tokens_in, tokens_out=esc_res.tokens_out,
+                                      model=esc_model, cost_usd=esc_res.cost_usd)
+                print(f"[runtime] escalation session={sid} reason={esc_reason} "
+                      f"model={esc_model}")
+            except LLMError as e:
+                audit.log_agent_event(cfg["crm"]["db_path"], "escalation_failed",
+                                      session_id=sid,
+                                      payload={"reason": esc_reason, "error": str(e)})
         crm.agent_reply(sid, final_text, draft_cards)
         state.add_usage(total_in, total_out, total_cost)
         audit.log_agent_event(cfg["crm"]["db_path"], "chat_reply", session_id=sid,
