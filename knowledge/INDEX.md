@@ -39,4 +39,5 @@
 ## Правила, принципы, инструменты (из диалога)
 
 - `rules` — 1: rules/seysmicheskiy-shov.md
+- `principles` — 1: principles/minimal-uzly.md
 <!-- knowledge:end -->
