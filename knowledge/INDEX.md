@@ -26,3 +26,11 @@
 - Не читай `media/`, не грузи картинки.
 - `session-log.md` держи ≤ 20 записей (старые вырезай).
 - Не пиши в `docs/` и `training/student/` — это чужие зоны.
+
+<!-- books:start -->
+## Книги (загружено агентом)
+
+- `mehanika-demo` — глав: 2
+  - [mehanika-demo/01-glava-1-vvedenie.md](books/mehanika-demo/01-glava-1-vvedenie.md)
+  - [mehanika-demo/02-glava-2-osnovy-rasceta.md](books/mehanika-demo/02-glava-2-osnovy-rasceta.md)
+<!-- books:end -->
