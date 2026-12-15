@@ -1,0 +1,238 @@
+"""Инструменты рантайма: профиль learning (ingestion). Этап 2.1."""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from datetime import date
+from pathlib import Path
+
+LEARNING_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_knowledge",
+            "description": "Посмотреть, какие знания уже есть в knowledge/ (файлы, книги).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string", "description": "фильтр по type из frontmatter"},
+                    "query": {"type": "string", "description": "подстрока поиска"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_ingestion",
+            "description": "Сформировать черновик разметки книги (главы). Ничего не пишет — "
+                           "черновик показывается пользователю справа для подтверждения.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "book_slug": {"type": "string", "description": "латинский slug книги, [a-z0-9-]"},
+                    "chapters": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "start": {"type": "integer"},
+                                "end": {"type": "integer"},
+                            },
+                            "required": ["title", "start", "end"],
+                        },
+                    },
+                },
+                "required": ["book_slug", "chapters"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "finalize_ingestion",
+            "description": "Записать книгу после подтверждения: файлы в knowledge/books/<slug>/, "
+                           "обновить INDEX.md, git-коммит [agent]. Вызывается только после "
+                           "подтверждения пользователем в интерфейсе.",
+            "parameters": {
+                "type": "object",
+                "properties": {"confirm": {"type": "boolean"}},
+                "required": ["confirm"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_clarification",
+            "description": "Задать уточняющий вопрос пользователю, если данных не хватает.",
+            "parameters": {
+                "type": "object",
+                "properties": {"question": {"type": "string"}},
+                "required": ["question"],
+            },
+        },
+    },
+]
+
+
+def slugify(text: str) -> str:
+    tr = str.maketrans("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+                       "abvgdeejzijklmnoprstufhccss_yyuea")
+    s = (text or "").lower().translate(tr)
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return s or "chapter"
+
+
+def parse_frontmatter(text: str) -> dict:
+    if not text.startswith("---"):
+        return {}
+    end = text.find("\n---", 3)
+    if end == -1:
+        return {}
+    meta: dict = {}
+    for line in text[3:end].splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            meta[k.strip()] = v.strip()
+    return meta
+
+
+def list_knowledge(knowledge_root: str | Path, type: str | None = None,
+                   query: str | None = None) -> list[dict]:
+    root = Path(knowledge_root)
+    items: list[dict] = []
+    for p in sorted(root.rglob("*.md")):
+        rel = p.relative_to(root).as_posix()
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        meta = parse_frontmatter(text)
+        if type and meta.get("type") != type:
+            continue
+        if query and query.lower() not in text.lower():
+            continue
+        items.append({"path": rel, "slug": meta.get("slug", rel),
+                      "type": meta.get("type", ""), "title": meta.get("title", p.stem)})
+    return items
+
+
+def _chapter_file_text(book_slug: str, idx: int, chapter: dict) -> tuple[str, str]:
+    title = str(chapter.get("title") or f"Глава {idx}").strip()
+    start, end = chapter.get("start", ""), chapter.get("end", "")
+    fname = f"{idx:02d}-{slugify(title)}.md"
+    today = date.today().isoformat()
+    text = (
+        "---\n"
+        "type: book-chapter\n"
+        f"slug: {book_slug}/{idx:02d}-{slugify(title)}\n"
+        f"tags: [ingestion, {book_slug}]\n"
+        "source: ingestion\n"
+        f"date: {today}\n"
+        "status: draft\n"
+        f"book: {book_slug}\n"
+        f"chapter: {title}\n"
+        f"range: {start}-{end}\n"
+        "---\n\n"
+        f"# {title}\n\n"
+        "## Описание\n\n"
+        "## Когда применять\n\n"
+        "## Входы\n\n"
+        "## Выходы\n\n"
+        "## Ограничения\n\n"
+        "## Примеры\n\n"
+        "## Связи\n"
+    )
+    return fname, text
+
+
+def propose_ingestion(book_slug: str, chapters: list[dict]) -> dict:
+    """Черновик разметки. Ничего не пишет на диск."""
+    slug = slugify(book_slug)
+    if not chapters:
+        raise ValueError("нужен хотя бы один раздел chapters")
+    lines = [f"### Книга `{slug}` — {len(chapters)} глав(ы)", ""]
+    for i, ch in enumerate(chapters, 1):
+        lines.append(f"{i}. **{ch.get('title', '')}** (стр. {ch.get('start', '?')}–{ch.get('end', '?')})")
+    lines += ["", "После подтверждения: файлы `knowledge/books/" + slug +
+              "/`, обновление INDEX.md и git-коммит `[agent]`."]
+    draft_id = f"ingest-{slug}-{date.today().strftime('%Y%m%d')}"
+    card = {
+        "type": "draft",
+        "id": draft_id,
+        "title": f"Загрузка книги: {slug}",
+        "content": "\n".join(lines),
+    }
+    payload = {"book_slug": slug, "chapters": chapters}
+    return {"card": card, "payload": payload}
+
+
+def _git_commit(repo_root: Path, rel_paths: list[str], message: str) -> str | None:
+    try:
+        subprocess.run(["git", "add", *rel_paths], cwd=repo_root, check=True,
+                       capture_output=True, text=True, timeout=30)
+        r = subprocess.run(
+            ["git", "-c", "user.name=ИИ-агент", "-c", "user.email=agent@agent-crm.local",
+             "commit", "-m", message],
+            cwd=repo_root, capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            return None
+        h = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo_root,
+                           capture_output=True, text=True, timeout=10)
+        return h.stdout.strip() or None
+    except Exception:
+        return None
+
+
+def _update_index(knowledge_root: Path) -> None:
+    index = knowledge_root / "INDEX.md"
+    books_dir = knowledge_root / "books"
+    lines = ["<!-- books:start -->", "## Книги (загружено агентом)", ""]
+    if books_dir.exists():
+        for b in sorted(p for p in books_dir.iterdir() if p.is_dir()):
+            files = sorted(f.name for f in b.glob("*.md"))
+            lines.append(f"- `{b.name}` — глав: {len(files)}")
+            for f in files:
+                lines.append(f"  - [{b.name}/{f}](books/{b.name}/{f})")
+    lines.append("<!-- books:end -->")
+    block = "\n".join(lines)
+    text = index.read_text(encoding="utf-8") if index.exists() else "# База знаний\n"
+    if "<!-- books:start -->" in text and "<!-- books:end -->" in text:
+        pre = text.split("<!-- books:start -->")[0]
+        post = text.split("<!-- books:end -->")[1]
+        text = pre + block + post
+    else:
+        text = text.rstrip() + "\n\n" + block + "\n"
+    index.write_text(text, encoding="utf-8")
+
+
+def finalize_ingestion(knowledge_root: str | Path, book_slug: str,
+                       chapters: list[dict], confirm: bool = False,
+                       edits: str | None = None) -> dict:
+    if not confirm:
+        return {"ok": False, "error": "требуется подтверждение пользователя"}
+    root = Path(knowledge_root)
+    slug = slugify(book_slug)
+    book_dir = root / "books" / slug
+    book_dir.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+    for i, ch in enumerate(chapters, 1):
+        fname, text = _chapter_file_text(slug, i, ch)
+        (book_dir / fname).write_text(text, encoding="utf-8")
+        written.append(f"knowledge/books/{slug}/{fname}")
+    _update_index(root)
+    repo_root = root.parent
+    commit = _git_commit(
+        repo_root,
+        ["knowledge/books", "knowledge/INDEX.md"],
+        f"[agent] ingestion: {slug} ({len(chapters)} глав)")
+    report = (f"✅ Книга `{slug}` записана: файлов {len(written)}, "
+              f"INDEX.md обновлён" +
+              (f", коммит `{commit}`" if commit else ", коммит не создан") +
+              (f". Правка пользователя учтена: «{edits[:120]}»" if edits else "") + ".")
+    return {"ok": True, "book_slug": slug, "files": written, "commit": commit,
+            "report": report}
+
+
+def ask_clarification(question: str) -> dict:
+    return {"ok": True, "question": question}

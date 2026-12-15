@@ -1,0 +1,28 @@
+model_learning: gpt-4o-mini
+model_work: gpt-4o
+model_escalation: o1
+
+limits:
+  max_tool_calls_per_task: 5
+  max_tokens_per_task: 8000
+  max_cost_per_day_usd: 5.0
+
+crm:
+  base_url: http://127.0.0.1:8090
+  db_path: ../crm/server/crm.db
+  agent_user: agent
+  agent_password_env: CRM_AGENT_PASSWORD
+
+knowledge:
+  root: ../knowledge
+
+runtime:
+  poll_interval_sec: 3
+  state_dir: state
+
+pricing_usd_per_1m:
+  gpt-4o: {in: 2.5, out: 10.0}
+  gpt-4o-mini: {in: 0.15, out: 0.6}
+  o1: {in: 15.0, out: 60.0}
+  claude-sonnet-4-20250514: {in: 3.0, out: 15.0}
+  claude-3-5-haiku-latest: {in: 0.8, out: 4.0}

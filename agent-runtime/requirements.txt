@@ -1,0 +1,5 @@
+# Зависимости рантайма (Python 3.10+)
+requests>=2.31
+PyYAML>=6.0
+# SDK провайдеров не требуются: HTTP-клиент LLM реализован на requests
+# (при желании можно добавить openai/anthropic — llm_client их не использует)
