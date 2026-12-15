@@ -1743,6 +1743,32 @@ def api_chat_agent_reply():
     return jsonify({"ok": True}), 201
 
 
+# --- agent service: конфиг моделей и события для удалённого рантайма (ноутбук) ----
+@app.route("/api/agent/llm-config")
+def api_agent_llm_config():
+    u, err, code = require_role("agent", "admin")
+    if err:
+        return err, code
+    roles = {r["role"]: r["model"] for r in q("SELECT role, model FROM llm_roles")}
+    provs = [{"name": p["name"], "provider": p["provider"], "base_url": p["base_url"],
+              "enabled": p["enabled"], "models": p["models"], "env_key": p.get("env_key")}
+             for p in llm_providers()]
+    return jsonify({"roles": roles, "providers": provs})
+
+
+@app.route("/api/agent/events", methods=["POST"])
+def api_agent_events():
+    u, err, code = require_role("agent", "admin")
+    if err:
+        return err, code
+    body = (request.get_json(silent=True) or {}).get("body", "")
+    if not isinstance(body, str) or not body.startswith("[agent]"):
+        return jsonify({"error": "ожидается строка события с префиксом [agent]"}), 400
+    q("INSERT INTO events(user_id, body, created) VALUES(?,?,?)",
+      (u["id"], body[:4000], now()))
+    return jsonify({"ok": True}), 201
+
+
 # --- static --------------------------------------------------------------------
 @app.route("/")
 def index():

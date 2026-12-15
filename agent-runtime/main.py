@@ -33,7 +33,7 @@ RUNTIME_DIR = Path(__file__).resolve().parent
 def load_config(path: Path) -> dict:
     cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
     base = path.resolve().parent
-    cfg["crm"]["base_url"] = cfg["crm"]["base_url"].rstrip("/")
+    cfg["crm"]["base_url"] = (os.environ.get("CRM_BASE_URL") or cfg["crm"]["base_url"]).rstrip("/")
     cfg["crm"]["db_path"] = str((base / cfg["crm"]["db_path"]).resolve())
     cfg["knowledge"]["root"] = str((base / cfg["knowledge"]["root"]).resolve())
     cfg["runtime"]["state_dir"] = str((base / cfg["runtime"]["state_dir"]).resolve())
@@ -94,6 +94,16 @@ class CrmClient:
                         json={"body": body}, timeout=15)
         if r.status_code >= 400:
             raise RuntimeError(r.json().get("error", r.text[:200]))
+
+    # --- сервисные эндпоинты удалённого рантайма (ноутбук) ----------------
+    def llm_config(self) -> dict:
+        r = self.s.get(self.base + "/api/agent/llm-config", timeout=15)
+        r.raise_for_status()
+        return r.json()
+
+    def post_event(self, body: str) -> None:
+        r = self.s.post(self.base + "/api/agent/events", json={"body": body}, timeout=15)
+        r.raise_for_status()
 
 
 class State:
@@ -239,17 +249,57 @@ REJECTED_MARKERS = ("отклонен", "отклонён", "отклонил", 
 HIGH_PRIORITY_MARKERS = ("priority: high", "приоритет: высокий", "срочно", "#high")
 
 
-def get_escalation_model(cfg: dict) -> str:
-    """Модель escalation из llm_roles CRM (o1 или Claude), фолбэк — config.yaml."""
+_LLM_CFG: dict = {"roles": {}, "providers": []}
+
+
+def refresh_llm_cfg(cfg: dict, crm: CrmClient) -> None:
+    """Роли и провайдеры LLM: локальная БД CRM (Kali) или API CRM (ноутбук)."""
+    global _LLM_CFG
+    db = cfg["crm"]["db_path"]
+    if os.path.exists(db):
+        try:
+            con = sqlite3.connect(db, timeout=5)
+            roles = {r: m for r, m in con.execute("SELECT role, model FROM llm_roles")}
+            provs = []
+            for name, prov, base, en, mj, env in con.execute(
+                    "SELECT name, provider, base_url, enabled, models_json, env_key "
+                    "FROM llm_providers"):
+                try:
+                    models = json.loads(mj or "[]")
+                except Exception:
+                    models = []
+                provs.append({"name": name, "provider": prov, "base_url": base,
+                              "enabled": bool(en), "models": models, "env_key": env})
+            con.close()
+            _LLM_CFG = {"roles": roles, "providers": provs}
+            return
+        except sqlite3.Error:
+            pass
     try:
-        con = sqlite3.connect(cfg["crm"]["db_path"], timeout=5)
-        row = con.execute("SELECT model FROM llm_roles WHERE role='escalation'").fetchone()
-        con.close()
-        if row and row[0]:
-            return str(row[0])
-    except sqlite3.Error:
-        pass
-    return str(cfg.get("model_escalation", "o1"))
+        remote = crm.llm_config()
+        _LLM_CFG = {"roles": remote.get("roles", {}),
+                    "providers": remote.get("providers", [])}
+    except Exception:
+        _LLM_CFG = {"roles": {}, "providers": []}
+
+
+def role_model(cfg: dict, role: str, fallback: str) -> str:
+    m = _LLM_CFG.get("roles", {}).get(role)
+    return str(m) if m else str(fallback)
+
+
+def model_route(model: str) -> dict:
+    """provider/base_url/env_key для модели из llm_providers (пусто — дефолт клиента)."""
+    for p in _LLM_CFG.get("providers", []):
+        if p.get("enabled") and model in (p.get("models") or []):
+            return {"provider": p.get("provider"), "base_url": p.get("base_url"),
+                    "env_key": p.get("env_key")}
+    return {}
+
+
+def get_escalation_model(cfg: dict) -> str:
+    """Модель escalation из llm_roles CRM (o1 / Claude / deepseek), фолбэк — config."""
+    return role_model(cfg, "escalation", str(cfg.get("model_escalation", "o1")))
 
 
 def detect_escalation(user_content: str, reply_text: str, tool_count: int,
@@ -274,18 +324,19 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                  mode: str) -> None:
     limits = cfg["limits"]
     if mode == "learning":
-        model = cfg["model_learning"]
+        model = role_model(cfg, "student", cfg["model_learning"])
         tool_schemas = tools.LEARNING_TOOLS
 
         def executor(tc: dict, cards: list[dict], sid: int) -> dict:
             return execute_learning_tool(cfg, state, sid, tc, cards)
     else:
-        model = cfg["model_work"]
+        model = role_model(cfg, "architect", cfg["model_work"])
         tool_schemas = tools.WORK_TOOLS
 
         def executor(tc: dict, cards: list[dict], sid: int) -> dict:
             return execute_work_tool(cfg, crm, state, sid, tc, cards)
 
+    route = model_route(model)
     for item in crm.pending(mode):
         sid = item["session_id"]
         usage = state.load_usage()
@@ -315,7 +366,10 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
         final_text = ""
         try:
             for _step in range(6):
-                res = llm.chat(llm_messages, tools=tool_schemas, model=model)
+                res = llm.chat(llm_messages, tools=tool_schemas, model=model,
+                               provider=route.get("provider"),
+                               base_url=route.get("base_url"),
+                               env_key=route.get("env_key"))
                 total_in += res.tokens_in
                 total_out += res.tokens_out
                 total_cost += res.cost_usd
@@ -339,6 +393,8 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                 asked = False
                 for tc in res.tool_calls:
                     output = executor(tc, draft_cards, sid)
+                    print(f"[runtime] tool {tc['name']} -> "
+                          f"{'ok' if output.get('ok', True) else output.get('error', 'fail')}")
                     llm_messages.append({"role": "tool", "tool_call_id": tc["id"],
                                          "content": json.dumps(output, ensure_ascii=False)})
                     if tc["name"] == "ask_clarification":
@@ -362,8 +418,12 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
             esc_reason = detect_escalation(item["content"], final_text, tool_count, max_chain)
         if esc_reason:
             esc_model = get_escalation_model(cfg)
+            esc_route = model_route(esc_model)
             try:
-                esc_res = llm.escalate(llm_messages, model=esc_model)
+                esc_res = llm.escalate(llm_messages, model=esc_model,
+                                       provider=esc_route.get("provider"),
+                                       base_url=esc_route.get("base_url"),
+                                       env_key=esc_route.get("env_key"))
                 total_in += esc_res.tokens_in
                 total_out += esc_res.tokens_out
                 total_cost += esc_res.cost_usd
@@ -483,7 +543,8 @@ def execute_task(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
             return True
 
     llm_messages = context_builder.build_execution_messages(task, cfg["knowledge"]["root"])
-    model = cfg["model_work"]
+    model = role_model(cfg, "architect", cfg["model_work"])
+    route = model_route(model)
     total_in = total_out = tool_count = 0
     total_cost = 0.0
     final_text = ""
@@ -498,7 +559,10 @@ def execute_task(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
 
     try:
         for _step in range(6):
-            res = llm.chat(llm_messages, tools=tools.WORK_TOOLS, model=model)
+            res = llm.chat(llm_messages, tools=tools.WORK_TOOLS, model=model,
+                           provider=route.get("provider"),
+                           base_url=route.get("base_url"),
+                           env_key=route.get("env_key"))
             total_in += res.tokens_in
             total_out += res.tokens_out
             total_cost += res.cost_usd
@@ -525,6 +589,8 @@ def execute_task(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                     output = {"ok": True, "dry_run": True, "would_call": tc["name"]}
                 else:
                     output = execute_work_tool(cfg, crm, state, 0, tc, [])
+                    print(f"[runtime] tool {tc['name']} -> "
+                          f"{'ok' if output.get('ok', True) else output.get('error', 'fail')}")
                 llm_messages.append({"role": "tool", "tool_call_id": tc["id"],
                                      "content": json.dumps(output, ensure_ascii=False)})
             if total_in + total_out > int(limits["max_tokens_per_task"]):
@@ -578,6 +644,8 @@ def main() -> None:
     pw_env = cfg["crm"].get("agent_password_env", "CRM_AGENT_PASSWORD")
     password = os.environ.get(pw_env, "") or "agent123"
     crm.login(cfg["crm"]["agent_user"], password)
+    audit.set_remote(crm.post_event)
+    refresh_llm_cfg(cfg, crm)
     llm = LLMClient(pricing=cfg.get("pricing_usd_per_1m", {}),
                     mock=(args.mock or args.dry_run))
     state = State(cfg["runtime"]["state_dir"])
@@ -590,6 +658,7 @@ def main() -> None:
               f"model={cfg['model_work']}, CRM={cfg['crm']['base_url']}")
         while True:
             try:
+                refresh_llm_cfg(cfg, crm)
                 execute_task(cfg, crm, llm, state, dry_run=args.dry_run)
             except requests.RequestException as e:
                 print(f"[runtime] сеть: {e}")
@@ -603,6 +672,7 @@ def main() -> None:
           f"mock={args.mock}")
     while True:
         try:
+            refresh_llm_cfg(cfg, crm)
             process_pending(cfg, crm, llm, state)
             process_confirmations(cfg, crm, state)
         except requests.RequestException as e:

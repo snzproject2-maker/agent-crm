@@ -117,3 +117,18 @@ python3 main.py --once                  # (без --tasks) один цикл ч�
 
 Ограничения безопасности: задача в `done` не меняется; агенту недоступны настройки,
 пользователи и SSH к Windows-ВМ.
+
+## DeepSeek (этап C) и удалённый рантайм на ноутбуке Mint
+
+- Провайдер `deepseek` (`provider: openai_compatible`, base_url `https://api.deepseek.com/v1`,
+  env_key `DEEPSEEK_API_KEY`) — вкладка DeepSeek в «Настройки → Модели и ключи».
+- Рантайм берёт роли из `llm_roles` CRM (architect / student / escalation) и маршрутизирует
+  модель к провайдеру из `llm_providers` (provider/base_url/env_key) — при смене роли
+  в кабинете рантайм подхватывает её на следующем цикле.
+- Pricing DeepSeek — в `config.yaml` (`pricing_usd_per_1m`, пиковые ставки USD/1M).
+- **Запуск на другой машине (ноутбук)**: локальной БД CRM там нет — рантайм работает через API:
+  - `CRM_BASE_URL=http://<IP-Kali>:8090` (override в ENV) — адрес CRM;
+  - роли/провайдеры — `GET /api/agent/llm-config`;
+  - аудит — `POST /api/agent/events` (fallback audit.py, если файла crm.db локально нет);
+  - ключ LLM — в ENV (`source ~/.deepseek.env`, файл 0600, не в git).
+- Пример: `source ~/.deepseek.env && CRM_BASE_URL=http://<IP-Kali>:8090 python3 main.py --tasks --once`.

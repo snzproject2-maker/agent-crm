@@ -2,8 +2,8 @@ model_learning: gpt-4o-mini
 model_work: gpt-4o
 model_escalation: o1
 limits:
-  max_tool_calls_per_task: 5
-  max_tokens_per_task: 8000
+  max_tool_calls_per_task: 8
+  max_tokens_per_task: 40000
   max_cost_per_day_usd: 5.0
 crm:
   base_url: http://127.0.0.1:8090
@@ -31,6 +31,18 @@ pricing_usd_per_1m:
   claude-3-5-haiku-latest:
     in: 0.8
     out: 4.0
+  deepseek-chat:
+    in: 0.3
+    out: 1.2
+  deepseek-flash:
+    in: 0.3
+    out: 1.2
+  deepseek-reasoner:
+    in: 0.3
+    out: 1.2
+  deepseek-v4-pro:
+    in: 1.32
+    out: 3.96
 escalation:
   max_tool_calls_without_result: 3
 execution:
