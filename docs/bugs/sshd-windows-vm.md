@@ -68,3 +68,35 @@ schtasks /Run /TN sshd
    вставляется копипастом.
 3. Альтернативный канал управления, который работает всегда:
    RDP (3389) + VBoxManage (снимки/питание) — sshd не критичен.
+
+
+## Итоговое решение (проверено перезагрузкой ВМ, 2026-12-15)
+
+Причина повторявшегося отказа: host-ключи `C:\ProgramData\ssh\ssh_host_*_key`
+принадлежали пользователю `agent` (Win32-OpenSSH требует владельца SYSTEM или
+Администраторов). Задача Планировщика `\sshd` с `sshd.exe -d` была временным
+костылём и после перезапуска ВМ не поднимала службу.
+
+Что реально помогло (в PowerShell от администратора):
+```powershell
+# 1. Владелец ключей -> SYSTEM (ВАЖНО: icacls не позволяет вместе с /setowner
+#    указывать /inheritance и /grant — только отдельной командой!)
+Get-ChildItem C:\ProgramData\ssh\ssh_host_*_key | ForEach-Object {
+    icacls $_.FullName /setowner '*S-1-5-18'
+}
+# ACL у ключей уже был верный: SYSTEM + Administrators (проверено icacls)
+
+# 2. Служба: автозапуск и старт
+sc.exe config sshd start= auto
+sc.exe start sshd
+
+# 3. Удалить старую отладочную задачу
+schtasks /Delete /TN sshd /F
+```
+Проверка: `sc query sshd` → RUNNING; `shutdown /r /t 3` → после ребута ВМ
+`SSH-2.0-OpenSSH_for_Windows_9.5`, вход `agent` работает без вмешательства
+(подтверждено uptime 0.6 мин в момент проверки).
+
+Важно для скриптов через SSH/PowerShell: в Windows Server/PS 5.1 файлы `.ps1`
+с кириллицей должны иметь UTF-8 BOM; запуск — `powershell -NoProfile
+-ExecutionPolicy Bypass -File script.ps1`.
