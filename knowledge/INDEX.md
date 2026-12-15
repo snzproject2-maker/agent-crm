@@ -34,3 +34,9 @@
   - [mehanika-demo/01-glava-1-vvedenie.md](books/mehanika-demo/01-glava-1-vvedenie.md)
   - [mehanika-demo/02-glava-2-osnovy-rasceta.md](books/mehanika-demo/02-glava-2-osnovy-rasceta.md)
 <!-- books:end -->
+
+<!-- knowledge:start -->
+## Правила, принципы, инструменты (из диалога)
+
+- `rules` — 1: rules/seysmicheskiy-shov.md
+<!-- knowledge:end -->
