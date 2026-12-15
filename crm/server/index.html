@@ -394,10 +394,14 @@ function loadCourse(){
       sel.innerHTML='Ученик: <select onchange="loadCourse()">'+j.students.map(s=>`<option value="${s.id}" ${s.id===j.view_id?'selected':''}>${s.display}</option>`).join('')+'</select>';
     }
     const stName={queue:['Очередь','amber'],in_progress:['В работе','blue'],review:['На проверке','amber'],done:['Пройдено','green']};
-    document.getElementById('courseList').innerHTML=j.classes.map(c=>{
+    const canEdit=ME.role!=='student';
+    const addClassBtn=canEdit?`<button class="btn sm primary" onclick="addClass()">+ Класс</button>`:'';
+    document.getElementById('courseList').innerHTML=addClassBtn+j.classes.map(c=>{
       const pct=c.total?Math.round(c.done*100/c.total):0;
       return `<div class="card" style="margin-bottom:12px">
-        <h3 style="font-size:16px;color:var(--text);margin-bottom:4px">📘 Класс ${c.cls}. ${c.title}</h3>
+        <h3 style="font-size:16px;color:var(--text);margin-bottom:4px">📘 Класс ${c.cls}. ${c.title}
+          ${canEdit?`<button class="btn sm" onclick="addChapter('${c.cls}')" style="margin-left:8px">+ Глава</button>
+          <button class="btn sm red" onclick="removeCourseItem('class','${c.cls}')">✕</button>`:''}</h3>
         <div class="bar"><i style="width:${pct}%"></i></div>
         <div class="sub">пройдено уроков: ${c.done} из ${c.total} (${pct}%)</div>
         ${c.chapters.map(ch=>{
@@ -407,17 +411,41 @@ function loadCourse(){
               <span class="pill blue" style="margin-left:6px">${ch.done}/${ch.total}</span>
               <span class="sub" style="margin-left:6px">${cp}%</span></summary>
             <div style="padding:8px 0 2px 6px">
+            ${canEdit?`<button class="btn sm" onclick="addLesson('${c.cls}','${ch.module}')">+ Урок</button>
+            <button class="btn sm red" onclick="removeCourseItem('chapter','${c.cls}','${ch.module}')">✕ глава</button>`:''}
             ${ch.lessons.map(l=>{
               const st=l.status?`<span class="pill ${stName[l.status][1]}">${stName[l.status][0]}</span>`:'<span class="pill" style="background:#f1f4f8;color:var(--muted)">не назначен</span>';
               const ttl=l.title.replace(/'/g,"\\'");
-              const btn=(ME.role!=='student'&&!l.task_id)?`<button class="btn sm" onclick="assignLesson(${j.view_id},'${ch.module}','${l.num}','${ttl}')">назначить</button>`:(l.task_id?`<button class="btn sm" onclick="openTask(${l.task_id})">открыть</button>`:'');
-              return `<div style="display:flex;gap:8px;align-items:center;padding:4px 0;font-size:13px"><span style="flex:1">• ${l.title}</span>${st}${btn}</div>`;
-            }).join('')||'<p class="sub">уроки в разработке</p>'}
+              const btn=(canEdit&&!l.task_id)?`<button class="btn sm" onclick="assignLesson(${j.view_id},'${ch.module}','${l.num}','${ttl}')">назначить</button>`:(l.task_id?`<button class="btn sm" onclick="openTask(${l.task_id})">открыть</button>`:'');
+              const del=canEdit?`<button class="btn sm red" onclick="removeCourseItem('lesson','${c.cls}','${ch.module}','${l.num}')">✕</button>`:'';
+              return `<div style="display:flex;gap:8px;align-items:center;padding:4px 0;font-size:13px"><span style="flex:1">• ${l.title}</span>${st}${btn}${del}</div>`;
+            }).join('')||'<p class="sub">уроков пока нет</p>'}
             </div></details>`;
         }).join('')}
       </div>`;
     }).join('');
   }).catch(alertErr);
+}
+function addClass(){
+  const t=prompt('Название нового класса:');
+  if(!t)return;
+  api('/course/add',{method:'POST',body:JSON.stringify({type:'class',title:t})}).then(loadCourse).catch(alertErr);
+}
+function addChapter(cls){
+  const m=prompt('Номер главы (например 07):');
+  const t=prompt('Название главы:');
+  if(!m||!t)return;
+  api('/course/add',{method:'POST',body:JSON.stringify({type:'chapter',cls,module:m,title:t})}).then(loadCourse).catch(alertErr);
+}
+function addLesson(cls,module){
+  const n=prompt('Номер урока (например 01):');
+  const t=prompt('Название урока:');
+  if(!n||!t)return;
+  api('/course/add',{method:'POST',body:JSON.stringify({type:'lesson',cls,module,num:n,title:t})}).then(loadCourse).catch(alertErr);
+}
+function removeCourseItem(type,cls,module,num){
+  if(!confirm('Удалить '+type+'? Задачи при этом не удаляются, но пропадут из курса.'))return;
+  api('/course/remove',{method:'POST',body:JSON.stringify({type,cls,module,num})}).then(loadCourse).catch(alertErr);
 }
 function assignLesson(sid,module,num,title){
   api('/course/assign',{method:'POST',body:JSON.stringify({student_id:sid,module,lesson_num:num,title})})

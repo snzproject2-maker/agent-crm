@@ -632,6 +632,18 @@ def lesson_status_for(student_id, module, num):
     return t
 
 
+def course_structure():
+    """Структура курса: пользовательская из настроек, иначе встроенная."""
+    s = get_settings()
+    try:
+        custom = json.loads(s.get("course_custom") or "[]")
+        if custom:
+            return custom
+    except Exception:
+        pass
+    return json.loads(json.dumps(CLASSES))
+
+
 @app.route("/api/course")
 def api_course():
     u, err, code = require_role()
@@ -643,7 +655,7 @@ def api_course():
     else:
         view_id = request.args.get("student_id", type=int) or (students[0]["id"] if students else None)
     out = []
-    for c in CLASSES:
+    for c in course_structure():
         chapters = []
         cls_done = cls_total = 0
         for ch in c["chapters"]:
@@ -665,6 +677,72 @@ def api_course():
         out.append({"cls": c["cls"], "title": c["title"], "chapters": chapters,
                     "done": cls_done, "total": cls_total})
     return jsonify({"classes": out, "students": students, "view_id": view_id})
+
+
+@app.route("/api/course/add", methods=["POST"])
+def api_course_add():
+    u, err, code = require_role("owner", "agent")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    kind = data.get("type")
+    struct = course_structure()
+    if kind == "class":
+        title = (data.get("title") or "").strip()
+        if not title:
+            return jsonify({"error": "нужно название класса"}), 400
+        cls = str(max([int(c.get("cls", 0)) for c in struct] or [0]) + 1)
+        struct.append({"cls": cls, "title": title, "chapters": []})
+    elif kind == "chapter":
+        cls, module, title = data.get("cls", ""), (data.get("module") or "").strip(), (data.get("title") or "").strip()
+        c = next((x for x in struct if str(x.get("cls")) == str(cls)), None)
+        if not c or not module or not title:
+            return jsonify({"error": "нужны класс, номер и название главы"}), 400
+        if any(ch["module"] == module for ch in c["chapters"]):
+            return jsonify({"error": "глава с таким номером уже есть"}), 409
+        c["chapters"].append({"module": module, "title": title, "lessons": []})
+    elif kind == "lesson":
+        cls, module, num, title = (data.get("cls", ""), data.get("module", ""),
+                                   (data.get("num") or "").strip(), (data.get("title") or "").strip())
+        c = next((x for x in struct if str(x.get("cls")) == str(cls)), None)
+        ch = next((x for x in c["chapters"] if x["module"] == module), None) if c else None
+        if not ch or not num or not title:
+            return jsonify({"error": "нужны класс, глава, номер и название урока"}), 400
+        if any(l[0] == num for l in ch["lessons"]):
+            return jsonify({"error": "урок с таким номером уже есть"}), 409
+        ch["lessons"].append([num, title])
+    else:
+        return jsonify({"error": "неизвестный тип"}), 400
+    set_settings({"course_custom": json.dumps(struct, ensure_ascii=False)})
+    log_event(u["id"], f"[авто] структура курса: добавлен {kind}")
+    return jsonify({"ok": True}), 201
+
+
+@app.route("/api/course/remove", methods=["POST"])
+def api_course_remove():
+    u, err, code = require_role("owner", "agent")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    kind = data.get("type")
+    struct = course_structure()
+    if kind == "class":
+        struct = [x for x in struct if str(x.get("cls")) != str(data.get("cls"))]
+    elif kind == "chapter":
+        for c in struct:
+            if str(c.get("cls")) == str(data.get("cls")):
+                c["chapters"] = [x for x in c["chapters"] if x["module"] != data.get("module")]
+    elif kind == "lesson":
+        for c in struct:
+            if str(c.get("cls")) == str(data.get("cls")):
+                for ch in c["chapters"]:
+                    if ch["module"] == data.get("module"):
+                        ch["lessons"] = [l for l in ch["lessons"] if l[0] != data.get("num")]
+    else:
+        return jsonify({"error": "неизвестный тип"}), 400
+    set_settings({"course_custom": json.dumps(struct, ensure_ascii=False)})
+    log_event(u["id"], f"[авто] структура курса: удалён {kind}")
+    return jsonify({"ok": True})
 
 
 @app.route("/api/course/assign", methods=["POST"])
@@ -730,6 +808,7 @@ DEFAULT_SETTINGS = {
          "memory": 16384, "cpus": 4, "desc": "16 ГБ / 4 vCPU в Windows — остальное Mint: Blender/NVIDIA, локальная LLM"},
     ], ensure_ascii=False),
     "vm_current": "lira",
+    "course_custom": "[]",
     "sync_interval_min": "5",
 }
 
