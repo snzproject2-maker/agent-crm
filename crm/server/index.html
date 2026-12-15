@@ -76,13 +76,16 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
   <nav class="side">
     <div class="logo">🧠 Второй мозг</div>
     <a class="active" data-s="dashboard" onclick="show('dashboard')">📊 Дашборд</a>
+    <a data-s="chat" onclick="show('chat')">💬 Чат</a>
     <a data-s="board" onclick="show('board')">📋 Доска задач</a>
     <a data-s="course" onclick="show('course')">📚 Курс</a>
+    <a data-s="help" onclick="show('help')">❓ Памятка</a>
     <a data-s="questions" onclick="show('questions')">💬 Вопросы <span id="qBadge" style="background:var(--red);color:#fff;border-radius:999px;padding:0 7px;font-size:11px;margin-left:4px" class="hidden"></span></a>
     <a data-s="users" onclick="show('users')">👥 Пользователи</a>
     <a data-s="settings" onclick="show('settings')">⚙ Настройки</a>
     <div class="who">
       <b id="whoName"></b><br><span id="whoRole"></span>
+      <label style="display:block;margin:4px 0"><input type="checkbox" id="ttUserChk" onchange="toggleUserTooltips()"> подсказки</label>
       <button onclick="logout()">Выйти</button>
     </div>
   </nav>
@@ -102,11 +105,46 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
       </div>
     </section>
 
+    <section id="scr-chat" class="hidden">
+      <div class="top"><h1>Чат <span class="sub" id="chatModeLabel" style="font-weight:400"></span></h1>
+        <button class="btn sm" onclick="newChatSession()">+ Новый диалог</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1.6fr 1fr;gap:12px">
+        <div class="card" style="display:flex;flex-direction:column;min-height:60vh">
+          <div id="chatHistory" style="flex:1;overflow:auto;max-height:55vh;min-height:200px"></div>
+          <div class="inputline">
+            <input id="chatInput" placeholder="Сообщение…" onkeydown="if(event.key==='Enter')sendChat()">
+            <button class="btn primary" onclick="sendChat()">Отправить</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Предложение к записи</h3>
+          <div id="chatDrafts"><p class="sub">Пока пусто. Черновики появятся здесь (попробуйте «/draft …»).</p></div>
+        </div>
+      </div>
+    </section>
+
     <section id="scr-board" class="hidden">
       <div class="top"><h1>Доска задач</h1>
         <button class="btn primary" id="newTaskBtn" onclick="openNewTask()">+ Новая задача</button>
       </div>
       <div class="kanban" id="kanban"></div>
+    </section>
+
+    <section id="scr-help" class="hidden">
+      <div class="top"><h1>Памятка</h1><span class="sub" id="helpMeta"></span></div>
+      <div class="card">
+        <div id="helpTabs" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px"></div>
+        <div id="helpView" class="msg" style="background:#fff;border:1px solid var(--border);line-height:1.6"></div>
+        <div id="helpEdit" class="hidden" style="margin-top:10px">
+          <textarea id="helpEditArea" rows="16" style="width:100%;font-family:monospace;font-size:13px"></textarea>
+          <div style="margin-top:8px;display:flex;gap:8px">
+            <button class="btn primary" onclick="saveHelp()">Сохранить</button>
+            <button class="btn" onclick="cancelHelpEdit()">Отмена</button>
+          </div>
+        </div>
+        <div style="margin-top:10px"><button class="btn sm" id="helpEditBtn" onclick="editHelp()">✎ Править</button></div>
+      </div>
     </section>
 
     <section id="scr-course" class="hidden">
@@ -186,7 +224,8 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
           <label><input type="checkbox" id="stOverdue"> помечать просроченные</label><br>
           <label><input type="checkbox" id="stAutoApprove"> авто-приёмка «На проверке»</label><br>
           <label style="margin-left:20px">через часов: <input id="stAutoApproveHours" type="number" style="width:70px"></label><br>
-          <label><input type="checkbox" id="stFaq"> автоответы на вопросы из FAQ</label>
+          <label><input type="checkbox" id="stFaq"> автоответы на вопросы из FAQ</label><br>
+          <label><input type="checkbox" id="stTooltips"> подсказки интерфейса (глобально)</label>
           <h3 style="margin-top:12px">FAQ — ключевые слова, ответ</h3>
           <textarea id="stFaqLines" rows="6" style="width:100%" placeholder="сетка осей, оси => В САПФИР раздел «Сетка осей»…"></textarea>
           <div style="margin-top:10px;display:flex;gap:8px">
@@ -205,12 +244,33 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
         </div>
         <p class="sub">При переключении ВМ сохранит состояние, поменяет RAM/CPU и перезапустится (окно появится на экране ноутбука).</p>
       </div>
+      <div class="card" style="margin-top:12px" id="llmCard">
+        <h3>Модели и ключи (LLM)</h3>
+        <div id="llmProviderTabs" style="display:flex;gap:8px;margin-bottom:10px"></div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+          <label>base_url: <input id="llmBaseUrl" style="width:300px"></label>
+          <label><input type="checkbox" id="llmEnabled"> провайдер включён</label>
+          <span class="sub" id="llmKeyState"></span>
+        </div>
+        <div style="margin-bottom:8px">
+          <span class="sub">модели провайдера (по одному названию в строке):</span>
+          <textarea id="llmModels" rows="4" style="width:100%;font-family:monospace"></textarea>
+        </div>
+        <div style="display:flex;gap:8px;margin-bottom:14px">
+          <button class="btn primary" onclick="saveProvider()">Сохранить провайдера</button>
+          <button class="btn" onclick="testProvider()">Проверить</button>
+        </div>
+        <h3>Роль → модель</h3>
+        <table id="llmRolesTable"></table>
+        <p class="sub">API-ключи в БД не сохраняются: читаются только из ENV (OPENAI_API_KEY, ANTHROPIC_API_KEY).</p>
+      </div>
       <div class="card" style="margin-top:12px">
         <h3>Журнал автоматики — что система сделала сама</h3>
         <div id="autoLog"></div>
       </div>
     </section>
 
+    <button title="Памятка" onclick="show('help')" style="position:fixed;right:16px;bottom:16px;width:38px;height:38px;border-radius:50%;border:none;background:var(--accent);color:#fff;font-size:18px;font-weight:700;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.25);z-index:40">?</button>
   </main>
 </div>
 
@@ -259,7 +319,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
     <input id="nuLogin" placeholder="Логин" style="margin:8px 0">
     <input id="nuName" placeholder="Имя (отображается)" style="margin-bottom:8px">
     <input id="nuPass" type="password" placeholder="Пароль (от 6 символов)" style="margin-bottom:8px">
-    <select id="nuRole"><option value="student">Обучающийся</option><option value="agent">Агент</option></select>
+    <select id="nuRole"><option value="architect">Архитектор</option><option value="student">Обучающийся</option></select>
     <div style="margin-top:10px;display:flex;gap:8px">
       <button class="btn primary" onclick="createUser()">Создать</button>
       <button class="btn" onclick="closeModal('newUserModal')">Отмена</button>
@@ -274,7 +334,7 @@ const api=(path,opts={})=>fetch('/api'+path,{headers:{'Content-Type':'applicatio
   .then(async r=>{const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j;});
 
 function login(){
-  api('/login',{method:'POST',body:JSON.stringify({username:document.getElementById('loginUser').value,password:document.getElementById('loginPass').value})})
+  api('/login',{method:'POST',headers:{'X-Client':'web'},body:JSON.stringify({username:document.getElementById('loginUser').value,password:document.getElementById('loginPass').value})})
   .then(j=>{ME=j.user;enter();})
   .catch(e=>document.getElementById('loginErr').textContent=e.message);
 }
@@ -283,13 +343,14 @@ function enter(){
   document.getElementById('loginWrap').classList.add('hidden');
   document.getElementById('app').classList.remove('hidden');
   document.getElementById('whoName').textContent=ME.display;
-  document.getElementById('whoRole').textContent={owner:'Владелец',agent:'Агент/преподаватель',student:'Обучающийся'}[ME.role];
-  const canUsers=(ME.role==='owner'), canBoard=(ME.role!=='student')||true, canQuestions=(ME.role==='student');
+  document.getElementById('whoRole').textContent={admin:'Администратор',architect:'Архитектор',agent:'Агент (сервис)',student:'Обучающийся'}[ME.role];
+  const canUsers=(ME.role==='admin'), canBoard=(ME.role!=='student')||true, canQuestions=(ME.role==='student');
   document.querySelector('a[data-s="users"]').style.display=canUsers?'':'none';
-  document.querySelector('a[data-s="settings"]').style.display=(ME.role==='owner')?'':'none';
+  document.querySelector('a[data-s="settings"]').style.display=(ME.role==='admin')?'':'none';
   document.getElementById('newTaskBtn').style.display=(ME.role==='student')?'none':'';
   document.getElementById('newQBtn').style.display=canQuestions?'':'none';
   updateQBadge(0);
+  loadTooltips();
   show('dashboard');
 }
 function updateQBadge(n){
@@ -301,7 +362,8 @@ function show(name){
   document.querySelectorAll('.side a').forEach(a=>a.classList.toggle('active',a.dataset.s===name));
   document.querySelectorAll('main section').forEach(s=>s.classList.add('hidden'));
   document.getElementById('scr-'+name).classList.remove('hidden');
-  ({dashboard:loadDashboard,board:loadBoard,course:loadCourse,questions:loadQuestions,users:loadUsers,settings:loadSettings}[name])();
+  if(chatES){chatES.close();chatES=null;}
+  ({dashboard:loadDashboard,board:loadBoard,chat:loadChat,course:loadCourse,help:loadHelp,questions:loadQuestions,users:loadUsers,settings:loadSettings}[name])();
 }
 function loadDashboard(){
   api('/dashboard').then(d=>{
@@ -332,7 +394,7 @@ function loadBoard(){
 }
 function cardHtml(t){
   const acts=[];
-  if(t.status==='queue'&&ME.role!=='agent'&&ME.role!=='owner')acts.push(`<button class="btn sm primary" onclick="move(${t.id},'in_progress')">→ в работу</button>`);
+  if(t.status==='queue'&&ME.role==='student')acts.push(`<button class="btn sm primary" onclick="move(${t.id},'in_progress')">→ в работу</button>`);
   if(ME.role!=='student'){
     if(t.status==='queue')acts.push(`<button class="btn sm" onclick="move(${t.id},'in_progress')">→</button>`);
     if(t.status==='in_progress')acts.push(`<button class="btn sm" onclick="move(${t.id},'review')">→ проверка</button>`);
@@ -454,25 +516,26 @@ function assignLesson(sid,module,num,title){
 function loadUsers(){
   api('/users').then(j=>{
     USERS=j.users;
-    const roleName={owner:'Владелец',agent:'Агент',student:'Обучающийся'};
+    const roleName={admin:'Администратор',architect:'Архитектор',agent:'Агент (сервис)',student:'Обучающийся'};
     document.getElementById('userTable').innerHTML=
-      '<tr><th>Логин</th><th>Имя</th><th>Роль</th><th>Статус</th><th>Задачи</th>'+(ME.role==='owner'?'<th>Действия</th>':'')+'</tr>'+
+      '<tr><th>Логин</th><th>Имя</th><th>Роль</th><th>Статус</th><th>Задачи</th>'+(ME.role==='admin'?'<th>Действия</th>':'')+'</tr>'+
       j.users.map(u=>{
         const isMe=u.id===ME.id;
-        const roleCell=ME.role==='owner'
-          ? `<select onchange="saveUser(${u.id},this.value)" ${isMe&&u.role==='owner'?'disabled':''}>
+        const roleCell=(ME.role==='admin'&&u.role==='admin')
+          ? `<span class="pill red">Администратор</span>`
+          : `<select onchange="saveUser(${u.id},this.value)">
+               <option value="architect" ${u.role==='architect'?'selected':''}>Архитектор</option>
                <option value="student" ${u.role==='student'?'selected':''}>Обучающийся</option>
-               <option value="agent" ${u.role==='agent'?'selected':''}>Агент</option>
-               <option value="owner" ${u.role==='owner'?'selected':''}>Владелец</option></select>`
-          : `<span class="pill ${u.role==='owner'?'red':u.role==='agent'?'blue':'green'}">${roleName[u.role]}</span>`;
-        const acts=ME.role==='owner'
+               <option value="agent" ${u.role==='agent'?'selected':''}>Агент (сервис)</option>
+             </select>`;
+        const acts=ME.role==='admin'
           ? `<button class="btn sm" onclick="resetPw(${u.id},'${u.username}')">пароль</button>
              <button class="btn sm" onclick="toggleActive(${u.id})" ${isMe?'disabled':''}>${u.active?'отключить':'включить'}</button>
              <button class="btn sm red" onclick="delUser(${u.id},'${u.username}')" ${isMe?'disabled':''}>удалить</button>`
           : '';
         return `<tr><td>${u.username}</td><td>${u.display}</td><td>${roleCell}</td>
           <td><span class="pill ${u.active?'green':'red'}">${u.active?'активен':'отключён'}</span></td>
-          <td>${u.tasks_done}/${u.tasks_total}</td>${ME.role==='owner'?`<td>${acts}</td>`:''}</tr>`;
+          <td>${u.tasks_done}/${u.tasks_total}</td>${ME.role==='admin'?`<td>${acts}</td>`:''}</tr>`;
       }).join('');
   }).catch(alertErr);
 }
@@ -555,6 +618,7 @@ function loadSettings(){
     document.getElementById('stAutoApprove').checked=s.auto_approve_enabled==='1';
     document.getElementById('stAutoApproveHours').value=s.auto_approve_hours||'48';
     document.getElementById('stFaq').checked=s.faq_enabled==='1';
+    document.getElementById('stTooltips').checked=s.show_tooltips_global!=='0';
     document.getElementById('stWsHost').value=s.ws_host||'';
     document.getElementById('stWsPort').value=s.ws_ssh_port||'22';
     document.getElementById('stWsUser').value=s.ws_ssh_user||'';
@@ -571,6 +635,7 @@ function loadSettings(){
     document.getElementById('stFaqLines').value=faq.map(f=>(f.keywords||[]).join(', ')+' => '+f.answer).join('\n');
     loadAutoLog();
     loadVmInfo();
+    loadLlm();
   }).catch(alertErr);
 }
 function saveSettings(){
@@ -586,6 +651,7 @@ function saveSettings(){
     auto_approve_enabled:document.getElementById('stAutoApprove').checked?'1':'0',
     auto_approve_hours:document.getElementById('stAutoApproveHours').value||'48',
     faq_enabled:document.getElementById('stFaq').checked?'1':'0',
+    show_tooltips_global:document.getElementById('stTooltips').checked?'1':'0',
     ws_host:document.getElementById('stWsHost').value.trim(),
     ws_ssh_user:document.getElementById('stWsUser').value.trim(),
     ws_ssh_port:document.getElementById('stWsPort').value.trim()||'22',
@@ -666,6 +732,248 @@ function applyVmProfile(){
   if(!confirm('Переключить режим ВМ? Состояние Windows будет сохранено, ВМ перезапустится.'))return;
   api('/vm/apply',{method:'POST',body:JSON.stringify({profile:el.value})})
   .then(()=>{loadVmInfo();loadAutoLog();}).catch(alertErr);
+}
+let LLM_PROVIDERS=[], LLM_ROLES=[], LLM_ACTIVE='openai';
+function llmRoleOption(m, cur){
+  return `<option value="${m}" ${m===cur?'selected':''}>${m}</option>`;
+}
+function loadLlm(){
+  api('/llm').then(j=>{
+    LLM_PROVIDERS=j.providers; LLM_ROLES=j.roles;
+    if(!LLM_PROVIDERS.find(p=>p.provider===LLM_ACTIVE))
+      LLM_ACTIVE=LLM_PROVIDERS[0]?LLM_PROVIDERS[0].provider:'openai';
+    document.getElementById('llmProviderTabs').innerHTML=LLM_PROVIDERS.map(p=>
+      `<button class="btn sm ${p.provider===LLM_ACTIVE?'primary':''}" onclick="LLM_ACTIVE='${p.provider}';loadLlm()">${p.provider}</button>`).join('');
+    const p=LLM_PROVIDERS.find(x=>x.provider===LLM_ACTIVE)||{base_url:'',enabled:false,models:[],key_in_env:false,env_var:''};
+    document.getElementById('llmBaseUrl').value=p.base_url||'';
+    document.getElementById('llmEnabled').checked=!!p.enabled;
+    document.getElementById('llmModels').value=(p.models||[]).join('\n');
+    document.getElementById('llmKeyState').textContent=
+      'Ключ: только из ENV ('+(p.env_var||'—')+') — '+(p.key_in_env?'задан':'не задан');
+    const avail=[];
+    LLM_PROVIDERS.filter(x=>x.enabled).forEach(x=>(x.models||[]).forEach(m=>{if(!avail.includes(m))avail.push(m)}));
+    const roleNames={architect:'Архитектор (work)',student:'Обучающийся (learning)',escalation:'Escalation'};
+    const mkOpts=cur=>{
+      let opts='<option value="">—</option>';
+      const all=[...avail]; if(cur&&!all.includes(cur))all.push(cur);
+      all.forEach(m=>opts+=llmRoleOption(m,cur));
+      return opts;
+    };
+    document.getElementById('llmRolesTable').innerHTML=
+      '<tr><th>Роль</th><th>Модель</th><th>Fallback</th><th></th></tr>'+
+      LLM_ROLES.map(r=>`<tr><td>${roleNames[r.role]||r.role}</td>
+        <td><select id="rolem_${r.role}">${mkOpts(r.model)}</select></td>
+        <td><select id="rolef_${r.role}">${mkOpts(r.fallback_model)}</select></td>
+        <td><button class="btn sm primary" onclick="saveRole('${r.role}')">Сохранить</button></td></tr>`).join('');
+  }).catch(alertErr);
+}
+function saveProvider(){
+  api('/llm/providers/'+LLM_ACTIVE,{method:'PUT',body:JSON.stringify({
+    base_url:document.getElementById('llmBaseUrl').value.trim(),
+    enabled:document.getElementById('llmEnabled').checked,
+    models:document.getElementById('llmModels').value.split('\n').map(s=>s.trim()).filter(s=>s)
+  })}).then(()=>loadLlm()).catch(alertErr);
+}
+function testProvider(){
+  api('/llm/test/'+LLM_ACTIVE,{method:'POST'})
+  .then(j=>{alert('Провайдер доступен, моделей: '+j.models);})
+  .catch(alertErr);
+}
+function saveRole(role){
+  api('/llm/roles/'+role,{method:'PUT',body:JSON.stringify({
+    model:document.getElementById('rolem_'+role).value,
+    fallback_model:document.getElementById('rolef_'+role).value
+  })}).then(()=>loadLlm()).catch(alertErr);
+}
+let HELP_PAGES=[], HELP_SLUG=null;
+function loadTooltips(){
+  return api('/tooltips').then(j=>{
+    TT_ENABLED=j.enabled; TOOLTIPS=j.tooltips||[];
+    const chk=document.getElementById('ttUserChk'); if(chk) chk.checked=j.user;
+    if(TT_ENABLED && !sessionStorage.getItem('tt_toast')){
+      sessionStorage.setItem('tt_toast','1');
+      const d=document.createElement('div');
+      d.id='ttToast';
+      d.style.cssText='position:fixed;left:50%;transform:translateX(-50%);bottom:64px;background:#101a2e;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;z-index:100;box-shadow:0 4px 12px rgba(0,0,0,.3)';
+      d.textContent='💡 Подсказки включены: наводите курсор на пункты меню и кнопки. Отключить — чекбокс «подсказки» внизу меню.';
+      document.body.appendChild(d);
+      setTimeout(()=>d.remove(),6000);
+    }
+  }).catch(()=>{});
+}
+function toggleUserTooltips(){
+  const en=document.getElementById('ttUserChk').checked;
+  api('/profile/tooltips',{method:'POST',body:JSON.stringify({enabled:en})})
+  .then(()=>loadTooltips()).catch(alertErr);
+}
+function hideTT(){ const b=document.getElementById('ttBubble'); if(b)b.style.display='none'; ttLastEl=null; }
+function goHelpFromTT(slug){ HELP_SLUG=slug; hideTT(); show('help'); }
+function showTT(el,t){
+  let b=document.getElementById('ttBubble');
+  if(!b){
+    b=document.createElement('div'); b.id='ttBubble';
+    b.style.cssText='position:fixed;z-index:200;max-width:300px;background:#101a2e;color:#fff;font-size:12px;padding:8px 10px;border-radius:8px;display:none;box-shadow:0 4px 12px rgba(0,0,0,.3);line-height:1.4';
+    b.addEventListener('mouseleave',hideTT);
+    document.body.appendChild(b);
+  }
+  ttLastEl=el;
+  b.innerHTML=(t.text||'')+(t.help?` <a style="color:#93c5fd;cursor:pointer;text-decoration:underline" onclick="goHelpFromTT('${t.help}')">Памятка →</a>`:'');
+  b.style.display='block';
+  const r=el.getBoundingClientRect();
+  b.style.left=Math.min(window.innerWidth-320, Math.max(8,r.left))+'px';
+  b.style.top=(r.bottom+6)+'px';
+}
+document.addEventListener('mouseover',e=>{
+  if(!TT_ENABLED) return;
+  if(e.target.closest && e.target.closest('#ttBubble')) return;
+  for(const t of TOOLTIPS){
+    let el=null; try{el=e.target.closest(t.selector);}catch(_){el=null;}
+    if(el){ showTT(el,t); return; }
+  }
+});
+document.addEventListener('mouseout',e=>{
+  if(!ttLastEl) return;
+  const b=document.getElementById('ttBubble');
+  if(e.relatedTarget && (ttLastEl.contains(e.relatedTarget) || (b && b.contains(e.relatedTarget)))) return;
+  hideTT();
+});
+
+function mdToHtml(md){
+  const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  let html=esc(md||'');
+  html=html.replace(/```([\s\S]*?)```/g,(m,c)=>`<pre style="background:#f4f6f8;padding:8px;border-radius:6px;overflow:auto">${c}</pre>`);
+  html=html.replace(/^### (.+)$/gm,'<h4>$1</h4>');
+  html=html.replace(/^## (.+)$/gm,'<h3>$1</h3>');
+  html=html.replace(/^# (.+)$/gm,'<h2>$1</h2>');
+  html=html.replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>');
+  html=html.replace(/`([^`]+)`/g,'<code style="background:#eef1f5;padding:1px 5px;border-radius:4px">$1</code>');
+  html=html.replace(/^- (.+)$/gm,'• $1');
+  html=html.replace(/\n/g,'<br>');
+  return html;
+}
+function loadHelp(){
+  api('/help').then(j=>{
+    HELP_PAGES=j.pages;
+    document.getElementById('helpTabs').innerHTML=j.pages.map(p=>
+      `<button class="btn sm ${p.slug===HELP_SLUG?'primary':''}" onclick="openHelp('${p.slug}')">${p.title}</button>`).join('');
+    if(!HELP_SLUG||!j.pages.find(p=>p.slug===HELP_SLUG)){
+      HELP_SLUG=null;
+      const pref=ME.role==='student'?'help/ingestion':'help/work';
+      HELP_SLUG=j.pages.find(p=>p.slug===pref)?pref:(j.pages[0]?j.pages[0].slug:null);
+    }
+    if(HELP_SLUG)openHelp(HELP_SLUG);
+  }).catch(alertErr);
+}
+function openHelp(slug){
+  HELP_SLUG=slug;
+  document.getElementById('helpEdit').classList.add('hidden');
+  document.getElementById('helpView').classList.remove('hidden');
+  api('/help/'+slug).then(j=>{
+    const pg=j.page;
+    document.getElementById('helpMeta').textContent=
+      `v${pg.version} · ред.: ${pg.updated_by_name||'—'} · ${pg.updated_at||''}`;
+    document.getElementById('helpView').innerHTML=mdToHtml(pg.content_md);
+    const canEdit=(ME.role==='admin'||ME.role==='architect');
+    document.getElementById('helpEditBtn').style.display=canEdit?'':'none';
+    document.querySelectorAll('#helpTabs button').forEach(b=>{
+      b.classList.toggle('primary', b.textContent===(HELP_PAGES.find(p=>p.slug===slug)||{}).title);
+    });
+  }).catch(alertErr);
+}
+function editHelp(){
+  if(ME.role!=='admin'&&ME.role!=='architect')return;
+  api('/help/'+HELP_SLUG).then(j=>{
+    document.getElementById('helpEditArea').value=j.page.content_md;
+    document.getElementById('helpView').classList.add('hidden');
+    document.getElementById('helpEditBtn').style.display='none';
+    document.getElementById('helpEdit').classList.remove('hidden');
+  }).catch(alertErr);
+}
+function cancelHelpEdit(){
+  document.getElementById('helpEdit').classList.add('hidden');
+  document.getElementById('helpView').classList.remove('hidden');
+  document.getElementById('helpEditBtn').style.display=(ME.role==='admin'||ME.role==='architect')?'':'none';
+}
+function saveHelp(){
+  const md=document.getElementById('helpEditArea').value;
+  api('/help/'+HELP_SLUG,{method:'PUT',body:JSON.stringify({content_md:md})})
+  .then(()=>{loadHelp();}).catch(alertErr);
+}
+let chatSessionId=null, chatES=null, chatLastId=0;
+function chatBubble(m){
+  if(m.role==='system') return `<div class="msg" style="text-align:center;color:var(--muted)">${m.content}</div>`;
+  const mine=m.role==='user';
+  return `<div class="bubble ${mine?'me':'other'}"><b>${mine?'Я':'Агент'}:</b> ${m.content}</div>`;
+}
+function renderDrafts(m){
+  let calls=[]; try{calls=JSON.parse(m.tool_calls_json||'[]')}catch(e){}
+  calls.filter(c=>c.type==='draft').forEach(d=>{
+    document.getElementById('chatDrafts').innerHTML=
+      `<div class="card" style="margin-bottom:8px"><b>${d.title||'Черновик'}</b>
+       <pre style="white-space:pre-wrap;font-size:12px">${d.content||''}</pre>
+       <div style="display:flex;gap:6px;flex-wrap:wrap">
+         <button class="btn sm green" onclick="confirmDraft('${d.id}','approve')">Подтвердить</button>
+         <button class="btn sm" onclick="confirmDraft('${d.id}','edit')">Править</button>
+         <button class="btn sm red" onclick="confirmDraft('${d.id}','reject')">Отклонить</button>
+       </div></div>`;
+  });
+}
+function appendChatMessage(m){
+  const h=document.getElementById('chatHistory');
+  h.insertAdjacentHTML('beforeend', chatBubble(m));
+  h.scrollTop=h.scrollHeight;
+  chatLastId=Math.max(chatLastId, m.id);
+  renderDrafts(m);
+}
+function openChatStream(sid){
+  if(chatES){chatES.close();}
+  chatES=new EventSource(`/api/chat/stream/${sid}?after=${chatLastId}`);
+  chatES.onmessage=(e)=>{
+    try{const d=JSON.parse(e.data); if(d.type==='message') appendChatMessage(d.message);}catch(err){}
+  };
+}
+function loadChat(){
+  api('/chat/session',{method:'POST',body:JSON.stringify({})}).then(j=>{
+    chatSessionId=j.session.id;
+    document.getElementById('chatModeLabel').textContent=
+      j.session.role==='work'?'· режим «Работа»':'· режим «Обучение»';
+    document.getElementById('chatHistory').innerHTML='';
+    document.getElementById('chatDrafts').innerHTML='<p class="sub">Пока пусто. Черновики появятся здесь (попробуйте «/draft …»).</p>';
+    chatLastId=0;
+    api('/chat/history/'+chatSessionId).then(h=>{
+      h.messages.forEach(m=>appendChatMessage(m));
+      openChatStream(chatSessionId);
+    }).catch(alertErr);
+  }).catch(alertErr);
+}
+function newChatSession(){
+  api('/chat/session',{method:'POST',body:JSON.stringify({new:true})}).then(j=>{
+    chatSessionId=j.session.id;
+    document.getElementById('chatModeLabel').textContent=
+      j.session.role==='work'?'· режим «Работа»':'· режим «Обучение»';
+    document.getElementById('chatHistory').innerHTML='';
+    document.getElementById('chatDrafts').innerHTML='<p class="sub">Новый диалог.</p>';
+    chatLastId=0;
+    if(chatES){chatES.close();}
+    openChatStream(chatSessionId);
+  }).catch(alertErr);
+}
+function sendChat(){
+  const inp=document.getElementById('chatInput');
+  const text=inp.value.trim();
+  if(!text||!chatSessionId)return;
+  inp.value='';
+  api('/chat/message',{method:'POST',body:JSON.stringify({session_id:chatSessionId,content:text})})
+  .catch(alertErr);
+}
+function confirmDraft(draftId, decision){
+  let edited='';
+  if(decision==='edit'){
+    edited=prompt('Отредактируйте текст черновика:');
+    if(edited===null)return;
+  }
+  api('/chat/confirm',{method:'POST',body:JSON.stringify({session_id:chatSessionId,draft_id:draftId,decision,edited_text:edited})})
+  .catch(alertErr);
 }
 document.getElementById('courseStudent')&&(document.getElementById('courseStudent').outerHTML='<span id="courseStudent"></span>');
 document.getElementById('courseStudent').innerHTML='';

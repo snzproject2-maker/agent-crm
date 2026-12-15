@@ -1,0 +1,16 @@
+{
+  "tooltips": [
+    {"selector": "[data-s='dashboard']", "text": "Дашборд: активные задачи, прогресс учеников и лента событий.", "help": "help/work"},
+    {"selector": "[data-s='chat']", "text": "Чат с ИИ-агентом. Черновики знаний появляются в панели справа.", "help": "help/work"},
+    {"selector": "[data-s='board']", "text": "Доска задач: колонки Очередь → В работе → На проверке → Готово.", "help": "help/work"},
+    {"selector": "[data-s='course']", "text": "Курс: классы → главы → уроки, статусы и назначение уроков.", "help": "help/work"},
+    {"selector": "[data-s='help']", "text": "Памятка: инструкции по работе с системой.", "help": "help/work"},
+    {"selector": "[data-s='questions']", "text": "Вопросы: тикеты ученик ↔ преподаватель, непрочитанные отмечены счётчиком.", "help": "help/ingestion"},
+    {"selector": "[data-s='users']", "text": "Пользователи: роли и доступы. Доступно только администратору.", "help": "help/work"},
+    {"selector": "[data-s='settings']", "text": "Настройки: автоматизация, SSH-машины, профили ВМ, модели.", "help": "help/work"},
+    {"selector": "#newTaskBtn", "text": "Создать новую задачу для обучающегося.", "help": "help/work"},
+    {"selector": "#newQBtn", "text": "Задать вопрос преподавателю.", "help": "help/ingestion"},
+    {"selector": "#chatInput", "text": "Введите сообщение. Начните с «/draft », чтобы предложить черновик знания.", "help": "help/ingestion"},
+    {"selector": "#helpEditBtn", "text": "Редактировать памятку (доступно admin и architect).", "help": "help/work"}
+  ]
+}

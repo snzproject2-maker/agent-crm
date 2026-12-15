@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 CRM «Второй мозг» — веб-прототип v2.
-Flask + SQLite. Роли: owner / agent / student. API для агента.
+Flask + SQLite. Роли: admin / architect / student (+agent сервис). API для агента.
 Доска экспортируется в crm/board.md (формат Obsidian Kanban).
 """
 import base64
@@ -18,7 +18,7 @@ import urllib.request
 from datetime import datetime, date, timedelta
 
 import paramiko
-from flask import Flask, request, jsonify, session, send_from_directory
+from flask import Flask, request, jsonify, session, send_from_directory, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
 BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -71,7 +71,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
             display TEXT NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('owner','agent','student')),
+            role TEXT NOT NULL CHECK(role IN ('admin','architect','student','agent')),
             password_hash TEXT NOT NULL,
             active INTEGER NOT NULL DEFAULT 1,
             created TEXT NOT NULL
@@ -123,11 +123,48 @@ def init_db():
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS chat_sessions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            role TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open'
+        );
+        CREATE TABLE IF NOT EXISTS chat_messages(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL REFERENCES chat_sessions(id),
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            tool_calls_json TEXT DEFAULT '[]',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS help_pages(
+            slug TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            content_md TEXT NOT NULL,
+            updated_by INTEGER REFERENCES users(id),
+            updated_at TEXT,
+            version INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS llm_providers(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider TEXT UNIQUE NOT NULL,
+            base_url TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 0,
+            models_json TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE TABLE IF NOT EXISTS llm_roles(
+            role TEXT PRIMARY KEY,
+            model TEXT NOT NULL DEFAULT '',
+            fallback_model TEXT NOT NULL DEFAULT ''
+        );
         """)
         # миграции для уже существующей базы
         cols = [r[1] for r in db.execute("PRAGMA table_info(users)").fetchall()]
         if "active" not in cols:
             db.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+        if "tooltips_enabled" not in cols:
+            db.execute("ALTER TABLE users ADD COLUMN tooltips_enabled INTEGER NOT NULL DEFAULT 1")
         tcols = [r[1] for r in db.execute("PRAGMA table_info(tasks)").fetchall()]
         if "lesson_num" not in tcols:
             db.execute("ALTER TABLE tasks ADD COLUMN lesson_num TEXT DEFAULT ''")
@@ -149,7 +186,8 @@ def seed():
     if q1("SELECT COUNT(*) c FROM users")["c"] > 0:
         return
     users = [
-        ("owner", "Владелец", "owner", "owner123"),
+        ("admin", "Администратор", "admin", "admin123"),
+        ("architect", "Архитектор", "architect", "architect123"),
         ("agent", "Агент", "agent", "agent123"),
         ("student1", "Ученик 1", "student", "student123"),
         ("student2", "Ученик 2", "student", "student123"),
@@ -238,6 +276,8 @@ def api_login():
         return jsonify({"error": "неверный логин или пароль"}), 401
     if not u["active"]:
         return jsonify({"error": "учётная запись отключена"}), 403
+    if u["role"] == "agent" and request.headers.get("X-Client") == "web":
+        return jsonify({"error": "сервисная учётка: вход только через API"}), 403
     session["uid"] = u["id"]
     return jsonify({"ok": True, "user": {"id": u["id"], "username": u["username"],
                                          "display": u["display"], "role": u["role"]}})
@@ -275,7 +315,7 @@ def api_tasks():
 
 @app.route("/api/tasks", methods=["POST"])
 def api_create_task():
-    u, err, code = require_role("owner", "agent")
+    u, err, code = require_role("admin", "architect", "agent")
     if err:
         return err, code
     data = request.get_json(silent=True) or {}
@@ -482,7 +522,7 @@ def api_question_reply(qid):
 
 @app.route("/api/questions/<int:qid>/close", methods=["POST"])
 def api_question_close(qid):
-    u, err, code = require_role("owner", "agent")
+    u, err, code = require_role("admin", "architect", "agent")
     if err:
         return err, code
     qq = q1("SELECT * FROM questions WHERE id=?", (qid,))
@@ -496,7 +536,7 @@ def api_question_close(qid):
 # --- users (админка) ------------------------------------------------------------
 @app.route("/api/users", methods=["GET"])
 def api_users():
-    u, err, code = require_role("owner", "agent")
+    u, err, code = require_role("admin", "agent")
     if err:
         return err, code
     rows = q("SELECT id, username, display, role, active, created FROM users ORDER BY id")
@@ -508,13 +548,16 @@ def api_users():
 
 @app.route("/api/users", methods=["POST"])
 def api_user_create():
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     data = request.get_json(silent=True) or {}
     username = (data.get("username") or "").strip()
     display = (data.get("display") or username).strip()
-    role = data.get("role") if data.get("role") in ("agent", "student") else "student"
+    role = (data.get("role") or "student").strip()
+    if role not in ("architect", "student"):
+        return jsonify({"error": "роль должна быть architect или student "
+                                 "(admin строго один, agent — сервисный)"}), 400
     password = data.get("password") or ""
     if not username or len(password) < 6:
         return jsonify({"error": "нужны логин и пароль от 6 символов"}), 400
@@ -528,7 +571,7 @@ def api_user_create():
 
 @app.route("/api/users/<int:uid>", methods=["PUT"])
 def api_user_update(uid):
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     target = q1("SELECT * FROM users WHERE id=?", (uid,))
@@ -536,12 +579,14 @@ def api_user_update(uid):
         return jsonify({"error": "пользователь не найден"}), 404
     data = request.get_json(silent=True) or {}
     new_role = data.get("role", target["role"])
-    if new_role not in ("owner", "agent", "student"):
+    if new_role not in ("admin", "architect", "student", "agent"):
         return jsonify({"error": "неверная роль"}), 400
-    if new_role != "owner" and target["role"] == "owner":
-        owners = q1("SELECT COUNT(*) c FROM users WHERE role='owner'")["c"]
-        if owners <= 1:
-            return jsonify({"error": "нельзя снять роль с единственного владельца"}), 400
+    if new_role == "admin" and target["role"] != "admin":
+        return jsonify({"error": "admin строго один — нельзя назначить второго"}), 400
+    if new_role != "admin" and target["role"] == "admin":
+        admins = q1("SELECT COUNT(*) c FROM users WHERE role='admin'")["c"]
+        if admins <= 1:
+            return jsonify({"error": "нельзя снять роль с единственного администратора"}), 400
     display = (data.get("display") or target["display"]).strip()
     q("UPDATE users SET role=?, display=? WHERE id=?", (new_role, display, uid))
     log_event(u["id"], f"обновил пользователя {target['username']}: роль={new_role}")
@@ -550,7 +595,7 @@ def api_user_update(uid):
 
 @app.route("/api/users/<int:uid>/password", methods=["POST"])
 def api_user_password(uid):
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     target = q1("SELECT * FROM users WHERE id=?", (uid,))
@@ -566,7 +611,7 @@ def api_user_password(uid):
 
 @app.route("/api/users/<int:uid>/active", methods=["POST"])
 def api_user_active(uid):
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     target = q1("SELECT * FROM users WHERE id=?", (uid,))
@@ -582,7 +627,7 @@ def api_user_active(uid):
 
 @app.route("/api/users/<int:uid>", methods=["DELETE"])
 def api_user_delete(uid):
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     target = q1("SELECT * FROM users WHERE id=?", (uid,))
@@ -681,7 +726,7 @@ def api_course():
 
 @app.route("/api/course/add", methods=["POST"])
 def api_course_add():
-    u, err, code = require_role("owner", "agent")
+    u, err, code = require_role("admin", "architect", "agent")
     if err:
         return err, code
     data = request.get_json(silent=True) or {}
@@ -720,7 +765,7 @@ def api_course_add():
 
 @app.route("/api/course/remove", methods=["POST"])
 def api_course_remove():
-    u, err, code = require_role("owner", "agent")
+    u, err, code = require_role("admin", "architect", "agent")
     if err:
         return err, code
     data = request.get_json(silent=True) or {}
@@ -747,7 +792,7 @@ def api_course_remove():
 
 @app.route("/api/course/assign", methods=["POST"])
 def api_course_assign():
-    u, err, code = require_role("owner", "agent")
+    u, err, code = require_role("admin", "architect", "agent")
     if err:
         return err, code
     data = request.get_json(silent=True) or {}
@@ -809,6 +854,8 @@ DEFAULT_SETTINGS = {
     ], ensure_ascii=False),
     "vm_current": "lira",
     "course_custom": "[]",
+    "show_tooltips_global": "1",
+    "chat_runtime_enabled": "0",
     "sync_interval_min": "5",
 }
 
@@ -830,7 +877,7 @@ def set_settings(data):
 
 def bot_user():
     return (q1("SELECT id FROM users WHERE role='agent' AND active=1 ORDER BY id LIMIT 1")
-            or q1("SELECT id FROM users WHERE role='owner' AND active=1 ORDER BY id LIMIT 1"))
+            or q1("SELECT id FROM users WHERE role='admin' AND active=1 ORDER BY id LIMIT 1"))
 
 
 def gitea_api(url, token, method, path, payload=None):
@@ -981,7 +1028,7 @@ def ssh_target(target):
 
 @app.route("/api/settings/ssh/test", methods=["POST"])
 def api_ssh_test():
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     target = (request.get_json(silent=True) or {}).get("target", "ws")
@@ -998,7 +1045,7 @@ def api_ssh_test():
 
 @app.route("/api/settings/ssh/exec", methods=["POST"])
 def api_ssh_exec():
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     data = request.get_json(silent=True) or {}
@@ -1040,7 +1087,7 @@ def vm_state():
 
 @app.route("/api/vm", methods=["GET"])
 def api_vm_get():
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     s = get_settings()
@@ -1054,7 +1101,7 @@ def api_vm_get():
 
 @app.route("/api/vm/apply", methods=["POST"])
 def api_vm_apply():
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     data = request.get_json(silent=True) or {}
@@ -1096,7 +1143,7 @@ def api_vm_apply():
 
 @app.route("/api/vm/action", methods=["POST"])
 def api_vm_action():
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     action = (request.get_json(silent=True) or {}).get("action", "")
@@ -1118,11 +1165,11 @@ def api_vm_action():
 # --- settings endpoints ---------------------------------------------------------
 @app.route("/api/settings", methods=["GET"])
 def api_settings_get():
-    u, err, code = require_role("owner", "agent")
+    u, err, code = require_role("admin", "agent")
     if err:
         return err, code
     s = get_settings()
-    if u["role"] != "owner":
+    if u["role"] != "admin":
         for k in ("gitea_token", "ws_password", "ws_key", "m3_password", "m3_key"):
             s[k] = "•••" if s.get(k) else ""
     return jsonify({"settings": s})
@@ -1130,7 +1177,7 @@ def api_settings_get():
 
 @app.route("/api/settings", methods=["PUT"])
 def api_settings_put():
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     data = request.get_json(silent=True) or {}
@@ -1149,7 +1196,7 @@ def api_settings_put():
 
 @app.route("/api/settings/gitea/test", methods=["POST"])
 def api_gitea_test():
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     s = get_settings()
@@ -1167,7 +1214,7 @@ def api_gitea_test():
 
 @app.route("/api/settings/gitea/push", methods=["POST"])
 def api_gitea_push():
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     ok, msg = gitea_push_board()
@@ -1179,7 +1226,7 @@ def api_gitea_push():
 
 @app.route("/api/automation/log")
 def api_automation_log():
-    u, err, code = require_role("owner", "agent")
+    u, err, code = require_role("admin", "agent")
     if err:
         return err, code
     rows = q("SELECT e.*, u.display author FROM events e LEFT JOIN users u ON u.id=e.user_id "
@@ -1189,11 +1236,470 @@ def api_automation_log():
 
 @app.route("/api/automation/run", methods=["POST"])
 def api_automation_run():
-    u, err, code = require_role("owner")
+    u, err, code = require_role("admin")
     if err:
         return err, code
     run_automation()
     return jsonify({"ok": True})
+
+
+# --- chat (этап 1.2; рантайма пока нет — заглушка/ENV LLM) -----------------------
+def chat_mode_for(role: str) -> str:
+    return "work" if role in ("admin", "architect") else "learning"
+
+
+def chat_llm_reply(mode: str, history: list, content: str):
+    """Простой вызов OpenAI через ENV-ключ (если задан). Иначе None → заглушка."""
+    key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not key:
+        return None
+    model = "gpt-4o-mini" if mode == "learning" else "gpt-4o"
+    msgs = [{"role": m["role"], "content": m["content"]} for m in history
+            if m["role"] in ("user", "assistant")]
+    body = json.dumps({"model": model, "messages": msgs}).encode()
+    req = urllib.request.Request(
+        "https://api.openai.com/v1/chat/completions", data=body,
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.loads(r.read())
+        return data["choices"][0]["message"]["content"]
+    except Exception:
+        return None
+
+
+def chat_stub_reply(mode: str, content: str):
+    """Заглушка ответа + демо-черновик, если пользователь попросил /draft или «запиши»."""
+    label = "Работа" if mode == "work" else "Обучение"
+    text = f"Заглушка (режим {label}): получено «{content[:200]}». Рантайм ещё не подключён."
+    tool_calls = []
+    low = content.lower()
+    if "/draft" in low or "запиши" in low or "черновик" in low:
+        tool_calls = [{
+            "type": "draft",
+            "id": "draft-" + now().replace(":", "").replace(" ", "-"),
+            "title": "Черновик знания",
+            "content": "## Описание\n" + content[:400],
+        }]
+        text += " Подготовлен черновик — проверьте панель справа."
+    return text, tool_calls
+
+
+@app.route("/api/chat/session", methods=["POST"])
+def api_chat_session():
+    u, err, code = require_role("admin", "architect", "student")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    if not data.get("new"):
+        row = q1("SELECT * FROM chat_sessions WHERE user_id=? AND status='open' "
+                 "ORDER BY id DESC LIMIT 1", (u["id"],))
+        if row:
+            return jsonify({"session": row})
+    mode = chat_mode_for(u["role"])
+    q("INSERT INTO chat_sessions(user_id, role, started_at, status) VALUES(?,?,?,'open')",
+      (u["id"], mode, now()))
+    sid = q1("SELECT last_insert_rowid() id")["id"]
+    row = q1("SELECT * FROM chat_sessions WHERE id=?", (sid,))
+    return jsonify({"session": row}), 201
+
+
+@app.route("/api/chat/history/<int:sid>")
+def api_chat_history(sid):
+    u, err, code = require_role("admin", "architect", "student")
+    if err:
+        return err, code
+    s = q1("SELECT * FROM chat_sessions WHERE id=?", (sid,))
+    if not s:
+        return jsonify({"error": "сессия не найдена"}), 404
+    if s["user_id"] != u["id"]:
+        return jsonify({"error": "нет прав"}), 403
+    rows = q("SELECT * FROM chat_messages WHERE session_id=? ORDER BY id", (sid,))
+    return jsonify({"session": s, "messages": rows})
+
+
+@app.route("/api/chat/message", methods=["POST"])
+def api_chat_message():
+    u, err, code = require_role("admin", "architect", "student")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    sid = data.get("session_id")
+    content = (data.get("content") or "").strip()
+    if not content:
+        return jsonify({"error": "пустое сообщение"}), 400
+    s = q1("SELECT * FROM chat_sessions WHERE id=?", (sid,))
+    if not s:
+        return jsonify({"error": "сессия не найдена"}), 404
+    if s["user_id"] != u["id"]:
+        return jsonify({"error": "нет прав"}), 403
+    q("INSERT INTO chat_messages(session_id, role, content, tool_calls_json, created_at) "
+      "VALUES(?,?,?,?,?)", (sid, "user", content, "[]", now()))
+    if get_settings().get("chat_runtime_enabled") == "1":
+        log_event(u["id"], f"[agent] чат-сессия {sid}: сообщение передано рантайму")
+        return jsonify({"ok": True}), 201
+    history = q("SELECT * FROM chat_messages WHERE session_id=? ORDER BY id", (sid,))
+    reply = chat_llm_reply(s["role"], history, content)
+    tool_calls = []
+    if reply is None:
+        reply, tool_calls = chat_stub_reply(s["role"], content)
+    q("INSERT INTO chat_messages(session_id, role, content, tool_calls_json, created_at) "
+      "VALUES(?,?,?,?,?)", (sid, "assistant", reply,
+                            json.dumps(tool_calls, ensure_ascii=False), now()))
+    log_event(u["id"], f"[agent] чат-сессия {sid}: сообщение ({s['role']})")
+    return jsonify({"ok": True}), 201
+
+
+@app.route("/api/chat/confirm", methods=["POST"])
+def api_chat_confirm():
+    u, err, code = require_role("admin", "architect", "student")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    sid = data.get("session_id")
+    draft_id = data.get("draft_id", "")
+    decision = data.get("decision")
+    if decision not in ("approve", "edit", "reject"):
+        return jsonify({"error": "decision: approve|edit|reject"}), 400
+    s = q1("SELECT * FROM chat_sessions WHERE id=?", (sid,))
+    if not s:
+        return jsonify({"error": "сессия не найдена"}), 404
+    if s["user_id"] != u["id"]:
+        return jsonify({"error": "нет прав"}), 403
+    labels = {"approve": "✅ Черновик подтверждён",
+              "edit": "✏️ Черновик отправлен на правку",
+              "reject": "❌ Черновик отклонён"}
+    note = labels[decision]
+    if decision == "edit" and data.get("edited_text"):
+        note += ": " + str(data["edited_text"])[:300]
+    if draft_id:
+        note += f" [draft:{draft_id}]"
+    if get_settings().get("chat_runtime_enabled") != "1":
+        note += " (заглушка рантайма)"
+    q("INSERT INTO chat_messages(session_id, role, content, tool_calls_json, created_at) "
+      "VALUES(?,?,?,?,?)", (sid, "system", note, "[]", now()))
+    log_event(u["id"], f"[agent] draft {draft_id}: {decision} (сессия {sid})")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/chat/stream/<int:sid>")
+def api_chat_stream(sid):
+    u, err, code = require_role("admin", "architect", "student")
+    if err:
+        return err, code
+    s = q1("SELECT * FROM chat_sessions WHERE id=?", (sid,))
+    if not s:
+        return jsonify({"error": "сессия не найдена"}), 404
+    if s["user_id"] != u["id"]:
+        return jsonify({"error": "нет прав"}), 403
+    after = request.args.get("after", type=int) or 0
+
+    def gen():
+        last = after
+        idle = 0
+        while True:
+            rows = q("SELECT * FROM chat_messages WHERE session_id=? AND id>? "
+                     "ORDER BY id", (sid, last))
+            for r in rows:
+                last = r["id"]
+                yield "data: " + json.dumps({"type": "message", "message": r},
+                                            ensure_ascii=False) + "\n\n"
+                idle = 0
+            if not rows:
+                idle += 1
+                if idle % 15 == 0:
+                    yield ": ping\n\n"
+                time.sleep(1)
+    return Response(gen(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# --- help_pages (этап 1.3) -------------------------------------------------------
+HELP_SEEDS = {
+    "help/work": {
+        "title": "Памятка: работа архитектора",
+        "content_md": """# Работа архитектора
+
+## Чат «Работа»
+- Режим чата определяется ролью: admin/architect — «Работа», student — «Обучение».
+- В чате агент предлагает **черновики знаний** — они появляются в панели справа.
+- Кнопки: **Подтвердить** (черновик уходит в запись), **Править** (отредактировать перед записью), **Отклонить**.
+
+## Задачи
+- Архитектор создаёт и двигает задачи, закрывает вопросы, редактирует структуру курса.
+- Статусы задачи: Очередь → В работе → На проверке → Готово.
+
+## Границы
+- Настройки, пользователи и управление ВМ — только у администратора.
+- Не изменяйте чужие зоны репозитория (knowledge/ — память агента, training/student/ — ученик).
+""",
+    },
+    "help/ingestion": {
+        "title": "Памятка: загрузка знаний (обучение)",
+        "content_md": """# Загрузка знаний (обучение)
+
+## Чат «Обучение»
+- Ваш режим чата — «Обучение». Помощник отвечает на вопросы и помогает загружать материалы.
+- Чтобы предложить материал для записи в базу знаний, напишите `/draft <тема>`.
+- Черновик появится в панели справа: **Подтвердить** / **Править** / **Отклонить**.
+
+## Вопросы
+- Вопросы преподавателю задаются в разделе «Вопросы»; на многие вопросы отвечает FAQ автоматически.
+
+## Уроки
+- Курс состоит из классов, глав и уроков. Статусы уроков видны в разделе «Курс».
+""",
+    },
+}
+
+
+def seed_help():
+    for slug, d in HELP_SEEDS.items():
+        if not q1("SELECT slug FROM help_pages WHERE slug=?", (slug,)):
+            q("INSERT INTO help_pages(slug, title, content_md, updated_by, updated_at, version) "
+              "VALUES(?,?,?,NULL,?,1)", (slug, d["title"], d["content_md"], now()))
+
+
+@app.route("/api/help")
+def api_help_list():
+    u, err, code = require_role("admin", "architect", "student")
+    if err:
+        return err, code
+    rows = q("SELECT h.slug, h.title, h.version, h.updated_at, u.display updated_by_name "
+             "FROM help_pages h LEFT JOIN users u ON u.id=h.updated_by ORDER BY h.slug")
+    return jsonify({"pages": rows})
+
+
+@app.route("/api/help/<path:slug>", methods=["GET"])
+def api_help_get(slug):
+    u, err, code = require_role("admin", "architect", "student")
+    if err:
+        return err, code
+    row = q1("SELECT h.*, u.display updated_by_name FROM help_pages h "
+             "LEFT JOIN users u ON u.id=h.updated_by WHERE h.slug=?", (slug,))
+    if not row:
+        return jsonify({"error": "страница не найдена"}), 404
+    return jsonify({"page": row})
+
+
+@app.route("/api/help/<path:slug>", methods=["PUT"])
+def api_help_put(slug):
+    u, err, code = require_role("admin", "architect")
+    if err:
+        return err, code
+    row = q1("SELECT * FROM help_pages WHERE slug=?", (slug,))
+    if not row:
+        return jsonify({"error": "страница не найдена"}), 404
+    data = request.get_json(silent=True) or {}
+    content_md = data.get("content_md")
+    if content_md is None:
+        return jsonify({"error": "нужен content_md"}), 400
+    title = (data.get("title") or row["title"]).strip()
+    q("UPDATE help_pages SET content_md=?, title=?, updated_by=?, updated_at=?, "
+      "version=version+1 WHERE slug=?",
+      (content_md, title, u["id"], now(), slug))
+    log_event(u["id"], f"[admin] памятка обновлена: {slug} (версия {row['version'] + 1})")
+    row = q1("SELECT h.*, u.display updated_by_name FROM help_pages h "
+             "LEFT JOIN users u ON u.id=h.updated_by WHERE h.slug=?", (slug,))
+    return jsonify({"ok": True, "page": row})
+
+
+# --- tooltips (этап 1.4) ----------------------------------------------------------
+@app.route("/api/tooltips")
+def api_tooltips():
+    u, err, code = require_role("admin", "architect", "student")
+    if err:
+        return err, code
+    s = get_settings()
+    try:
+        with open(os.path.join(BASE, "crm", "help", "tooltips.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {"tooltips": []}
+    global_ok = s.get("show_tooltips_global", "1") == "1"
+    user_ok = bool(u.get("tooltips_enabled", 1))
+    return jsonify({"enabled": global_ok and user_ok,
+                    "global": global_ok, "user": user_ok,
+                    "tooltips": data.get("tooltips", [])})
+
+
+@app.route("/api/profile/tooltips", methods=["POST"])
+def api_profile_tooltips():
+    u, err, code = require_role("admin", "architect", "student")
+    if err:
+        return err, code
+    enabled = 1 if (request.get_json(silent=True) or {}).get("enabled") else 0
+    q("UPDATE users SET tooltips_enabled=? WHERE id=?", (enabled, u["id"]))
+    return jsonify({"ok": True, "enabled": bool(enabled)})
+
+
+# --- LLM providers/roles (этап 1.5) -----------------------------------------------
+ENV_KEYS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
+LLM_PROVIDER_SEEDS = [
+    ("openai", "https://api.openai.com/v1", 1, ["gpt-4o", "gpt-4o-mini", "o1"]),
+    ("anthropic", "https://api.anthropic.com/v1", 0,
+     ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"]),
+]
+LLM_ROLE_SEEDS = [("architect", "gpt-4o", ""), ("student", "gpt-4o-mini", ""),
+                  ("escalation", "o1", "")]
+
+
+def seed_llm():
+    if not q1("SELECT id FROM llm_providers"):
+        for prov, base, en, models in LLM_PROVIDER_SEEDS:
+            q("INSERT INTO llm_providers(provider, base_url, enabled, models_json) "
+              "VALUES(?,?,?,?)", (prov, base, en, json.dumps(models)))
+    if not q1("SELECT role FROM llm_roles"):
+        for role, model, fb in LLM_ROLE_SEEDS:
+            q("INSERT INTO llm_roles(role, model, fallback_model) VALUES(?,?,?)",
+              (role, model, fb))
+
+
+def llm_providers():
+    rows = q("SELECT id, provider, base_url, enabled, models_json FROM llm_providers ORDER BY id")
+    for p in rows:
+        try:
+            p["models"] = json.loads(p["models_json"] or "[]")
+        except Exception:
+            p["models"] = []
+        p.pop("models_json", None)
+        p["enabled"] = bool(p["enabled"])
+        env_var = ENV_KEYS.get(p["provider"], "")
+        p["env_var"] = env_var
+        p["key_in_env"] = bool(os.environ.get(env_var, "").strip())
+    return rows
+
+
+@app.route("/api/llm")
+def api_llm_get():
+    u, err, code = require_role("admin")
+    if err:
+        return err, code
+    return jsonify({"providers": llm_providers(),
+                    "roles": q("SELECT role, model, fallback_model FROM llm_roles ORDER BY rowid")})
+
+
+@app.route("/api/llm/providers/<provider>", methods=["PUT"])
+def api_llm_provider_put(provider):
+    u, err, code = require_role("admin")
+    if err:
+        return err, code
+    row = q1("SELECT * FROM llm_providers WHERE provider=?", (provider,))
+    if not row:
+        return jsonify({"error": "провайдер не найден"}), 404
+    data = request.get_json(silent=True) or {}
+    base_url = (data.get("base_url") or row["base_url"]).strip()
+    enabled = 1 if data.get("enabled") else 0
+    models = data.get("models")
+    if not isinstance(models, list) or not all(isinstance(m, str) and m.strip() for m in models):
+        return jsonify({"error": "models должен быть списком непустых строк"}), 400
+    models = [m.strip() for m in models]
+    q("UPDATE llm_providers SET base_url=?, enabled=?, models_json=? WHERE provider=?",
+      (base_url, enabled, json.dumps(models), provider))
+    log_event(u["id"], f"[admin] llm провайдер {provider}: enabled={enabled}, моделей={len(models)}")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/llm/roles/<role>", methods=["PUT"])
+def api_llm_role_put(role):
+    u, err, code = require_role("admin")
+    if err:
+        return err, code
+    row = q1("SELECT * FROM llm_roles WHERE role=?", (role,))
+    if not row:
+        return jsonify({"error": "роль не найдена"}), 404
+    data = request.get_json(silent=True) or {}
+    model = (data.get("model") or row["model"]).strip()
+    fallback = (data.get("fallback_model") or "").strip()
+    avail = [m for p in llm_providers() if p["enabled"] for m in p["models"]]
+    if model not in avail:
+        return jsonify({"error": "модель недоступна у включённых провайдеров"}), 400
+    if fallback and fallback not in avail:
+        return jsonify({"error": "fallback-модель недоступна у включённых провайдеров"}), 400
+    q("UPDATE llm_roles SET model=?, fallback_model=? WHERE role=?", (model, fallback, role))
+    log_event(u["id"], f"[admin] llm роль {role}: модель={model}, fallback={fallback or '—'}")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/llm/test/<provider>", methods=["POST"])
+def api_llm_test(provider):
+    u, err, code = require_role("admin")
+    if err:
+        return err, code
+    row = q1("SELECT * FROM llm_providers WHERE provider=?", (provider,))
+    if not row:
+        return jsonify({"error": "провайдер не найден"}), 404
+    env_var = ENV_KEYS.get(provider, "")
+    key = os.environ.get(env_var, "").strip()
+    if not key:
+        return jsonify({"ok": False, "error": f"ключ не задан в ENV ({env_var})"}), 400
+    url = row["base_url"].rstrip("/") + "/models"
+    headers = {"Authorization": "Bearer " + key} if provider == "openai" else \
+              {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read())
+        n = len(data.get("data", [])) if isinstance(data, dict) else 0
+        return jsonify({"ok": True, "models": n})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
+
+# --- chat runtime service API (этап 2.1; роль agent) ------------------------------
+@app.route("/api/chat/pending")
+def api_chat_pending():
+    u, err, code = require_role("agent", "admin")
+    if err:
+        return err, code
+    mode = request.args.get("mode", "")
+    rows = q("""SELECT s.id session_id, s.user_id, s.role mode, us.display,
+                       m.id message_id, m.content, m.created_at
+                FROM chat_sessions s
+                JOIN users us ON us.id = s.user_id
+                JOIN chat_messages m ON m.session_id = s.id
+                WHERE s.status = 'open'
+                  AND (? = '' OR s.role = ?)
+                  AND m.id = (SELECT MAX(id) FROM chat_messages WHERE session_id = s.id)
+                  AND m.role = 'user'
+                ORDER BY m.id""", (mode, mode))
+    return jsonify({"pending": rows})
+
+
+@app.route("/api/chat/session-messages/<int:sid>")
+def api_chat_session_messages(sid):
+    u, err, code = require_role("agent", "admin")
+    if err:
+        return err, code
+    s = q1("SELECT * FROM chat_sessions WHERE id=?", (sid,))
+    if not s:
+        return jsonify({"error": "сессия не найдена"}), 404
+    after = request.args.get("after", type=int) or 0
+    rows = q("SELECT * FROM chat_messages WHERE session_id=? AND id>? ORDER BY id",
+             (sid, after))
+    return jsonify({"session": s, "messages": rows})
+
+
+@app.route("/api/chat/agent-reply", methods=["POST"])
+def api_chat_agent_reply():
+    u, err, code = require_role("agent", "admin")
+    if err:
+        return err, code
+    data = request.get_json(silent=True) or {}
+    sid = data.get("session_id")
+    content = (data.get("content") or "").strip()
+    tool_calls = data.get("tool_calls") or []
+    if not content:
+        return jsonify({"error": "пустой ответ"}), 400
+    s = q1("SELECT * FROM chat_sessions WHERE id=?", (sid,))
+    if not s:
+        return jsonify({"error": "сессия не найдена"}), 404
+    q("INSERT INTO chat_messages(session_id, role, content, tool_calls_json, created_at) "
+      "VALUES(?,?,?,?,?)",
+      (sid, "assistant", content, json.dumps(tool_calls, ensure_ascii=False), now()))
+    log_event(u["id"], f"[agent] ответ рантайма в сессию {sid}")
+    return jsonify({"ok": True}), 201
 
 
 # --- static --------------------------------------------------------------------
@@ -1202,9 +1708,46 @@ def index():
     return send_from_directory(SERVER_DIR, "index.html")
 
 
+def migrate_roles():
+    """owner -> admin (первый), остальные owner -> architect; CHECK на новые роли."""
+    has_old = q1("SELECT COUNT(*) c FROM users WHERE role='owner'")["c"]
+    sql = q1("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'")["sql"] or ""
+    if not has_old and "admin" in sql:
+        return
+    rows = q("SELECT * FROM users WHERE role='owner' ORDER BY id")
+    mapping = {}
+    for i, r in enumerate(rows):
+        mapping[r["id"]] = "admin" if i == 0 else "architect"
+    q("ALTER TABLE users RENAME TO users_old")
+    q("""CREATE TABLE users(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            display TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('admin','architect','student','agent')),
+            password_hash TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            created TEXT NOT NULL
+        )""")
+    for r in q("SELECT * FROM users_old ORDER BY id"):
+        role = mapping.get(r["id"], r["role"] if r["role"] in
+                           ("admin", "architect", "student", "agent") else "student")
+        q("INSERT INTO users(id,username,display,role,password_hash,active,created) "
+          "VALUES(?,?,?,?,?,?,?)",
+          (r["id"], r["username"], r["display"], role,
+           r["password_hash"], r["active"], r["created"]))
+    q("DROP TABLE users_old")
+    if not q1("SELECT id FROM users WHERE role='architect'"):
+        q("INSERT INTO users(username,display,role,password_hash,active,created) "
+          "VALUES('architect','Архитектор','architect',?,1,?)",
+          (generate_password_hash("architect123"), now()))
+
+
 if __name__ == "__main__":
     init_db()
+    migrate_roles()
     seed()
+    seed_help()
+    seed_llm()
     export_board()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     app.run(host="0.0.0.0", port=8090, threaded=True)

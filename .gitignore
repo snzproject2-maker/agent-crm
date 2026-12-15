@@ -14,3 +14,6 @@ __pycache__/
 crm/server/secret.key
 crm/server/.board_sync_hash
 crm/server/crm.db-*
+
+# runtime state
+agent-runtime/state/
