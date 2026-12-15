@@ -44,18 +44,35 @@ class LLMClient:
 
     # --- вход --------------------------------------------------------------
     def chat(self, messages: list[dict], tools: list[dict] | None = None,
-             model: str = "gpt-4o-mini") -> LLMResult:
+             model: str = "gpt-4o-mini", *,
+             provider: str | None = None,
+             base_url: str | None = None,
+             env_key: str | None = None) -> LLMResult:
         if self.mock:
             return self._mock_chat(messages, tools, model)
+        if provider == "openai_compatible":
+            return self._openai_compatible(messages, tools, model,
+                                           base_url=base_url, env_key=env_key)
+        if provider == "anthropic":
+            return self._anthropic(messages, tools, model)
+        if provider == "openai":
+            return self._openai(messages, tools, model)
+        if provider is not None:
+            raise LLMError(f"неизвестный провайдер: {provider!r} "
+                           f"(допустимо: openai | anthropic | openai_compatible)")
         if model.startswith("claude"):
             return self._anthropic(messages, tools, model)
         return self._openai(messages, tools, model)
 
     # --- escalation (этап 2.3) ---------------------------------------------
-    def escalate(self, messages: list[dict], model: str) -> LLMResult:
-        """Вызов escalation-модели (o1 / claude) без инструментов —
+    def escalate(self, messages: list[dict], model: str, *,
+                 provider: str | None = None,
+                 base_url: str | None = None,
+                 env_key: str | None = None) -> LLMResult:
+        """Вызов escalation-модели (o1 / claude / deepseek-reasoner) без инструментов —
         углублённый ответ по уже собранному контексту."""
-        return self.chat(messages, tools=None, model=model)
+        return self.chat(messages, tools=None, model=model,
+                         provider=provider, base_url=base_url, env_key=env_key)
 
     # --- HTTP с ретраями ---------------------------------------------------
     def _post(self, url: str, headers: dict, body: dict) -> dict:
@@ -93,6 +110,59 @@ class LLMClient:
             msg = data["choices"][0]["message"]
         except (KeyError, IndexError, TypeError):
             raise LLMError("неожиданный ответ OpenAI: " + str(data)[:200])
+        tool_calls: list[dict] = []
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            raw = fn.get("arguments") or "{}"
+            try:
+                args = json.loads(raw)
+            except Exception:
+                args = {"_raw": raw}
+            tool_calls.append({"id": tc.get("id", ""), "name": fn.get("name", ""),
+                               "arguments": args})
+        usage = data.get("usage") or {}
+        tin = int(usage.get("prompt_tokens", 0))
+        tout = int(usage.get("completion_tokens", 0))
+        return LLMResult(msg.get("content") or "", tool_calls, model, tin, tout,
+                         self.cost(model, tin, tout))
+
+    # --- openai_compatible (DeepSeek и др.; этап A) -------------------------
+    def _resolve_env_key(self, model: str, provider_name: str, env_key: str | None) -> str:
+        """Имя ENV-переменной с ключом: явный env_key -> соглашение по провайдеру/модели."""
+        if env_key:
+            return env_key.strip()
+        if provider_name == "deepseek" or model.startswith("deepseek"):
+            return "DEEPSEEK_API_KEY"
+        if provider_name == "openai" or model.startswith(("gpt", "o1")):
+            return "OPENAI_API_KEY"
+        if provider_name == "anthropic" or model.startswith("claude"):
+            return "ANTHROPIC_API_KEY"
+        raise LLMError("openai_compatible: не задан env_key (имя ENV-переменной с ключом)")
+
+    def _openai_compatible(self, messages, tools, model, *,
+                           base_url: str | None = None,
+                           env_key: str | None = None) -> LLMResult:
+        """OpenAI-совместимый провайдер (DeepSeek и т.п.):
+        POST {base_url}/chat/completions, ключ из ENV (env_key/соглашение)."""
+        if not base_url:
+            raise LLMError("openai_compatible: не задан base_url провайдера")
+        provider_name = "deepseek" if model.startswith("deepseek") else ""
+        env_var = self._resolve_env_key(model, provider_name, env_key)
+        key = os.environ.get(env_var, "").strip()
+        if not key:
+            raise LLMError(f"{env_var} не задан в ENV")
+        url = base_url.rstrip("/") + "/chat/completions"
+        body: dict = {"model": model, "messages": messages, "max_tokens": 2048}
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+        data = self._post(url,
+                          {"Authorization": "Bearer " + key,
+                           "Content-Type": "application/json"}, body)
+        try:
+            msg = data["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError):
+            raise LLMError("неожиданный ответ openai_compatible: " + str(data)[:200])
         tool_calls: list[dict] = []
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function") or {}
