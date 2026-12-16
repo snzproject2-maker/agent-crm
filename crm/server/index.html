@@ -113,7 +113,11 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
       <div style="display:grid;grid-template-columns:1.6fr 1fr;gap:12px">
         <div class="card" style="display:flex;flex-direction:column;min-height:60vh">
           <div id="chatHistory" style="flex:1;overflow:auto;max-height:55vh;min-height:200px"></div>
+          <div id="chatAttachList" class="sub" style="margin-bottom:4px"></div>
           <div class="inputline">
+            <label class="btn sm" for="chatFile" title="Прикрепить файл (txt, doc, dwg/dxf, картинки)">📎</label>
+            <input id="chatFile" type="file" multiple style="display:none" onchange="chatPickFiles(this)"
+                   accept=".txt,.md,.csv,.log,.json,.xml,.doc,.docx,.rtf,.odt,.pdf,.dwg,.dxf,.png,.jpg,.jpeg,.gif,.webp,.bmp">
             <input id="chatInput" placeholder="Сообщение…" onkeydown="if(event.key==='Enter')sendChat()">
             <button class="btn primary" onclick="sendChat()">Отправить</button>
           </div>
@@ -928,11 +932,33 @@ function saveHelp(){
   api('/help/'+HELP_SLUG,{method:'PUT',body:JSON.stringify({content_md:md})})
   .then(()=>{loadHelp();}).catch(alertErr);
 }
-let chatSessionId=null, chatES=null, chatLastId=0;
+let chatSessionId=null, chatES=null, chatLastId=0, chatFiles=[];
+function chatAttachHtml(atts){
+  if(!atts||!atts.length) return '';
+  return '<div style="margin-top:6px;display:flex;flex-direction:column;gap:4px">'+atts.map(a=>{
+    const url='/api/chat/attachment/'+a.id;
+    const kb=a.size<1024?a.size+' Б':(a.size<1048576?(a.size/1024).toFixed(1)+' КБ':(a.size/1048576).toFixed(1)+' МБ');
+    if(a.kind==='image')
+      return `<div><a href="${url}" target="_blank"><img src="${url}" alt="${escHtml(a.filename)}" style="max-width:220px;max-height:150px;border-radius:6px;border:1px solid var(--border)"></a><br><a href="${url}" target="_blank" style="font-size:11px">${escHtml(a.filename)} (${kb})</a></div>`;
+    const ico=a.kind==='cad'?'📐':(a.kind==='doc'?'📄':(a.kind==='text'?'📝':'📎'));
+    return `<a href="${url}" target="_blank">${ico} ${escHtml(a.filename)} <span style="color:var(--muted)">(${kb})</span></a>`;
+  }).join('')+'</div>';
+}
 function chatBubble(m){
   if(m.role==='system') return `<div class="msg" style="text-align:center;color:var(--muted)">${m.content}</div>`;
   const mine=m.role==='user';
-  return `<div class="bubble ${mine?'me':'other'}"><b>${mine?'Я':'Агент'}:</b> ${m.content}</div>`;
+  return `<div class="bubble ${mine?'me':'other'}"><b>${mine?'Я':'Агент'}:</b> ${m.content}${chatAttachHtml(m.attachments)}</div>`;
+}
+function chatPickFiles(inp){
+  for(const f of inp.files) chatFiles.push(f);
+  inp.value='';
+  renderChatAttach();
+}
+function chatRemoveFile(i){ chatFiles.splice(i,1); renderChatAttach(); }
+function renderChatAttach(){
+  const el=document.getElementById('chatAttachList'); if(!el) return;
+  el.innerHTML=chatFiles.map((f,i)=>
+    `<span style="margin-right:8px">📎 ${escHtml(f.name)} <a onclick="chatRemoveFile(${i})" style="cursor:pointer;color:var(--red)">✕</a></span>`).join('');
 }
 function renderDrafts(m){
   let calls=[]; try{calls=JSON.parse(m.tool_calls_json||'[]')}catch(e){}
@@ -987,12 +1013,22 @@ function newChatSession(){
     openChatStream(chatSessionId);
   }).catch(alertErr);
 }
-function sendChat(){
+async function sendChat(){
   const inp=document.getElementById('chatInput');
   const text=inp.value.trim();
-  if(!text||!chatSessionId)return;
-  inp.value='';
-  api('/chat/message',{method:'POST',body:JSON.stringify({session_id:chatSessionId,content:text})})
+  if((!text && !chatFiles.length) || !chatSessionId)return;
+  const attachIds=[];
+  try{
+    for(const f of chatFiles){
+      const fd=new FormData(); fd.append('session_id', chatSessionId); fd.append('file', f);
+      const r=await fetch('/api/chat/upload',{method:'POST',body:fd});
+      const j=await r.json().catch(()=>({}));
+      if(!r.ok) throw new Error(j.error||('HTTP '+r.status));
+      attachIds.push(j.attachment.id);
+    }
+  }catch(e){ alert('Не удалось загрузить файл: '+e.message); return; }
+  inp.value=''; chatFiles=[]; renderChatAttach();
+  api('/chat/message',{method:'POST',body:JSON.stringify({session_id:chatSessionId,content:text,attachment_ids:attachIds})})
   .catch(alertErr);
 }
 function confirmDraft(draftId, decision){

@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -20,7 +21,7 @@ import urllib.request
 from datetime import datetime, date, timedelta
 
 import paramiko
-from flask import Flask, request, jsonify, session, send_from_directory, Response
+from flask import Flask, request, jsonify, session, send_from_directory, send_file, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
 BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -33,6 +34,17 @@ KB_ROOT = os.path.join(BASE, "knowledge")
 KB_INDEX_DB = os.path.join(BASE, "agent-brain", "index.db")
 KB_REINDEX_LOG = os.path.join(BASE, "agent-brain", "reindex.log")
 RUNTIME_DIR = os.path.join(BASE, "agent-runtime")
+# --- чат: вложения пользователя (txt/doc/AutoCAD/картинки) ---------------------
+CHAT_UPLOAD_DIR = os.path.join(SERVER_DIR, "uploads", "chat")
+CHAT_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+CHAT_ATTACH_KINDS = {
+    ".txt": "text", ".md": "text", ".csv": "text", ".log": "text",
+    ".json": "text", ".xml": "text",
+    ".doc": "doc", ".docx": "doc", ".rtf": "doc", ".odt": "doc", ".pdf": "doc",
+    ".dwg": "cad", ".dxf": "cad",
+    ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image",
+    ".webp": "image", ".bmp": "image",
+}
 
 app = Flask(__name__)
 
@@ -48,6 +60,20 @@ _lock = threading.Lock()
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.execute("PRAGMA journal_mode=WAL")
+db.execute("""CREATE TABLE IF NOT EXISTS chat_attachments(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id INTEGER NOT NULL DEFAULT 0,
+    session_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    filename TEXT NOT NULL,
+    stored_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    mime TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    text_preview TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+)""")
+db.commit()
 
 
 def q(sql, args=()):
@@ -1316,6 +1342,159 @@ def chat_stub_reply(mode: str, content: str):
     return text, tool_calls
 
 
+# --- чат: вложения (txt / doc / AutoCAD / картинки) --------------------------------
+def _decode_text_bytes(data: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-8", "cp1251", "utf-16"):
+        try:
+            t = data.decode(enc)
+            if t.count("\ufffd") < 5:
+                return t
+        except (UnicodeDecodeError, UnicodeError):
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _strip_xml_tags(xml_text: str) -> str:
+    t = re.sub(r"(?is)<(script|style).*?</\1>", " ", xml_text)
+    t = re.sub(r"(?i)</(w:p|text:p|text:h|p)>", "\n", t)
+    t = re.sub(r"(?s)<[^>]+>", " ", t)
+    t = re.sub(r"[ \t]+", " ", t)
+    return t
+
+
+def _extract_text_preview(filename: str, kind: str, data: bytes, limit: int = 8000) -> str:
+    """Текстовая выжимка файла для контекста агента (без OCR; best-effort, stdlib)."""
+    ext = os.path.splitext(filename)[1].lower()
+    try:
+        if kind == "image":
+            return ""
+        if ext == ".docx":
+            import io
+            import zipfile
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                raw = z.read("word/document.xml").decode("utf-8", errors="ignore")
+            return re.sub(r"\n\s*\n+", "\n", _strip_xml_tags(raw)).strip()[:limit]
+        if ext == ".odt":
+            import io
+            import zipfile
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                raw = z.read("content.xml").decode("utf-8", errors="ignore")
+            return re.sub(r"\n\s*\n+", "\n", _strip_xml_tags(raw)).strip()[:limit]
+        if ext == ".doc":
+            # старый бинарный Word: эвристика — куски текста из cp1251/utf-16 представления
+            out = []
+            for enc in ("cp1251", "utf-16le"):
+                t = data.decode(enc, errors="ignore")
+                runs = re.findall(r"[\wА-Яа-яЁё][\wА-Яа-яЁё .,;:!?()«»\"'\-]{15,}", t)
+                out.extend(r.strip() for r in runs if r.strip())
+                if out:
+                    break
+            return "\n".join(out)[:limit]
+        if ext == ".rtf":
+            t = data.decode("cp1251", errors="ignore")
+            t = re.sub(r"\\'([0-9a-fA-F]{2})",
+                       lambda m: bytes([int(m.group(1), 16)]).decode("cp1251", errors="ignore"), t)
+            t = re.sub(r"\\par[d]?", "\n", t)
+            t = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", t)
+            t = t.replace("{", "").replace("}", "")
+            return re.sub(r"\n\s*\n+", "\n", t).strip()[:limit]
+        if ext == ".pdf":
+            import zlib
+            chunks = []
+            for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.S):
+                raw = m.group(1)
+                try:
+                    raw = zlib.decompress(raw)
+                except Exception:
+                    pass
+                for tm in re.finditer(rb"\((.{1,200}?)\)\s*Tj", raw):
+                    chunks.append(tm.group(1).decode("latin-1", errors="ignore"))
+            return " ".join(chunks).strip()[:limit]
+        if ext == ".dwg":
+            return ""
+        # текстовые форматы и DXF
+        return _decode_text_bytes(data).strip()[:limit]
+    except Exception:
+        return ""
+
+
+def _attachments_for_messages(rows: list[dict], with_preview: bool = False) -> list[dict]:
+    """Добавить к сообщениям поле attachments (по message_id)."""
+    if not rows:
+        return rows
+    ids = [r["id"] for r in rows]
+    ph = ",".join("?" * len(ids))
+    att = q(f"SELECT * FROM chat_attachments WHERE message_id IN ({ph}) ORDER BY id", ids)
+    by_msg: dict[int, list[dict]] = {}
+    for a in att:
+        d = {"id": a["id"], "filename": a["filename"], "kind": a["kind"],
+             "size": a["size"], "mime": a["mime"]}
+        if with_preview:
+            d["text_preview"] = a.get("text_preview") or ""
+        by_msg.setdefault(a["message_id"], []).append(d)
+    for r in rows:
+        r["attachments"] = by_msg.get(r["id"], [])
+    return rows
+
+
+@app.route("/api/chat/upload", methods=["POST"])
+def api_chat_upload():
+    u, err, code = require_role("admin", "architect", "student")
+    if err:
+        return err, code
+    sid = request.form.get("session_id", type=int)
+    s = q1("SELECT * FROM chat_sessions WHERE id=?", (sid,))
+    if not s:
+        return jsonify({"error": "сессия не найдена"}), 404
+    if s["user_id"] != u["id"]:
+        return jsonify({"error": "нет прав"}), 403
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return jsonify({"error": "файл не передан"}), 400
+    orig = os.path.basename(str(f.filename).replace("\\", "/")).strip()[:200] or "file"
+    ext = os.path.splitext(orig)[1].lower()
+    kind = CHAT_ATTACH_KINDS.get(ext)
+    if not kind:
+        allowed = " ".join(sorted(CHAT_ATTACH_KINDS))
+        return jsonify({"error": f"тип файла «{ext or '?'}» не поддерживается. Можно: {allowed}"}), 400
+    data = f.read()
+    if not data:
+        return jsonify({"error": "пустой файл"}), 400
+    if len(data) > CHAT_UPLOAD_MAX_BYTES:
+        return jsonify({"error": f"файл больше {CHAT_UPLOAD_MAX_BYTES // (1024 * 1024)} МБ"}), 413
+    os.makedirs(CHAT_UPLOAD_DIR, exist_ok=True)
+    stored = f"{int(time.time())}_{secrets.token_hex(4)}{ext}"
+    with open(os.path.join(CHAT_UPLOAD_DIR, stored), "wb") as fh:
+        fh.write(data)
+    preview = _extract_text_preview(orig, kind, data)
+    q("INSERT INTO chat_attachments(message_id, session_id, user_id, filename, stored_name, "
+      "kind, mime, size, text_preview, created_at) VALUES(0,?,?,?,?,?,?,?,?,?)",
+      (sid, u["id"], orig, stored, kind, f.mimetype or "", len(data), preview, now()))
+    aid = q1("SELECT last_insert_rowid() id")["id"]
+    return jsonify({"ok": True, "attachment": {
+        "id": aid, "filename": orig, "kind": kind, "size": len(data)}}), 201
+
+
+@app.route("/api/chat/attachment/<int:aid>")
+def api_chat_attachment(aid):
+    u, err, code = require_role()
+    if err:
+        return err, code
+    a = q1("SELECT * FROM chat_attachments WHERE id=?", (aid,))
+    if not a:
+        return jsonify({"error": "вложение не найдено"}), 404
+    if u["role"] not in ("agent", "admin"):
+        s = q1("SELECT * FROM chat_sessions WHERE id=?", (a["session_id"],))
+        if not s or s["user_id"] != u["id"]:
+            return jsonify({"error": "нет прав"}), 403
+    path = os.path.join(CHAT_UPLOAD_DIR, a["stored_name"])
+    if not os.path.isfile(path):
+        return jsonify({"error": "файл не найден на диске"}), 404
+    inline = (a["kind"] == "image" and request.args.get("dl") != "1")
+    return send_file(path, mimetype=a["mime"] or None, as_attachment=not inline,
+                     download_name=a["filename"], max_age=0)
+
+
 @app.route("/api/chat/session", methods=["POST"])
 def api_chat_session():
     u, err, code = require_role("admin", "architect", "student")
@@ -1346,6 +1525,7 @@ def api_chat_history(sid):
     if s["user_id"] != u["id"]:
         return jsonify({"error": "нет прав"}), 403
     rows = q("SELECT * FROM chat_messages WHERE session_id=? ORDER BY id", (sid,))
+    _attachments_for_messages(rows)
     return jsonify({"session": s, "messages": rows})
 
 
@@ -1357,18 +1537,34 @@ def api_chat_message():
     data = request.get_json(silent=True) or {}
     sid = data.get("session_id")
     content = (data.get("content") or "").strip()
-    if not content:
-        return jsonify({"error": "пустое сообщение"}), 400
     s = q1("SELECT * FROM chat_sessions WHERE id=?", (sid,))
     if not s:
         return jsonify({"error": "сессия не найдена"}), 404
     if s["user_id"] != u["id"]:
         return jsonify({"error": "нет прав"}), 403
+    # вложения: id, загруженных ранее через /api/chat/upload (ещё без message_id)
+    att_ids: list[int] = []
+    for raw in (data.get("attachment_ids") or []):
+        try:
+            aid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        a = q1("SELECT id FROM chat_attachments WHERE id=? AND session_id=? AND user_id=? "
+               "AND message_id=0", (aid, sid, u["id"]))
+        if a:
+            att_ids.append(a["id"])
+    if not content and not att_ids:
+        return jsonify({"error": "пустое сообщение"}), 400
     q("INSERT INTO chat_messages(session_id, role, content, tool_calls_json, created_at) "
       "VALUES(?,?,?,?,?)", (sid, "user", content, "[]", now()))
+    mid = q1("SELECT last_insert_rowid() id")["id"]
+    if att_ids:
+        ph = ",".join("?" * len(att_ids))
+        q(f"UPDATE chat_attachments SET message_id=? WHERE id IN ({ph})", [mid] + att_ids)
     if get_settings().get("chat_runtime_enabled") == "1":
-        log_event(u["id"], f"[agent] чат-сессия {sid}: сообщение передано рантайму")
-        return jsonify({"ok": True}), 201
+        log_event(u["id"], f"[agent] чат-сессия {sid}: сообщение передано рантайму" +
+                  (f" (вложений: {len(att_ids)})" if att_ids else ""))
+        return jsonify({"ok": True, "message_id": mid}), 201
     history = q("SELECT * FROM chat_messages WHERE session_id=? ORDER BY id", (sid,))
     reply = chat_llm_reply(s["role"], history, content)
     tool_calls = []
@@ -1378,7 +1574,7 @@ def api_chat_message():
       "VALUES(?,?,?,?,?)", (sid, "assistant", reply,
                             json.dumps(tool_calls, ensure_ascii=False), now()))
     log_event(u["id"], f"[agent] чат-сессия {sid}: сообщение ({s['role']})")
-    return jsonify({"ok": True}), 201
+    return jsonify({"ok": True, "message_id": mid}), 201
 
 
 @app.route("/api/chat/confirm", methods=["POST"])
@@ -1431,6 +1627,7 @@ def api_chat_stream(sid):
         while True:
             rows = q("SELECT * FROM chat_messages WHERE session_id=? AND id>? "
                      "ORDER BY id", (sid, last))
+            _attachments_for_messages(rows)
             for r in rows:
                 last = r["id"]
                 yield "data: " + json.dumps({"type": "message", "message": r},
@@ -1712,6 +1909,11 @@ def api_chat_pending():
                   AND m.id = (SELECT MAX(id) FROM chat_messages WHERE session_id = s.id)
                   AND m.role = 'user'
                 ORDER BY m.id""", (mode, mode))
+    for r in rows:
+        att = q("SELECT id, filename, kind, size, mime, text_preview "
+                "FROM chat_attachments WHERE message_id=? ORDER BY id",
+                (r["message_id"],))
+        r["attachments"] = [dict(a) for a in att]
     return jsonify({"pending": rows})
 
 
@@ -1726,6 +1928,7 @@ def api_chat_session_messages(sid):
     after = request.args.get("after", type=int) or 0
     rows = q("SELECT * FROM chat_messages WHERE session_id=? AND id>? ORDER BY id",
              (sid, after))
+    _attachments_for_messages(rows, with_preview=True)
     return jsonify({"session": s, "messages": rows})
 
 

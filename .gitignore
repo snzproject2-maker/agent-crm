@@ -20,3 +20,6 @@ agent-runtime/state/
 
 # vector index (derived, не коммитить: index.db + -wal/-shm)
 agent-brain/index.db*
+
+# вложения чата (файлы пользователей, не коммитить)
+crm/server/uploads/

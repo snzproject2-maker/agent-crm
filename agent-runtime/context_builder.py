@@ -67,6 +67,49 @@ def knowledge_fragments(query: str, knowledge_root: str | Path, *,
     return "\n\n".join(parts)
 
 
+def format_user_content(content: str, attachments: list[dict] | None) -> str:
+    """Дополнить текст сообщения описанием вложений (для контекста LLM)."""
+    if not attachments:
+        return content
+    lines: list[str] = []
+    if content:
+        lines.append(content)
+    lines.append("")
+    lines.append("📎 Вложения пользователя:")
+    for a in attachments:
+        name = str(a.get("filename") or "файл")
+        kind = str(a.get("kind") or "file")
+        try:
+            size = int(a.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        lines.append(f"- {name} ({kind}, {size} байт)")
+        preview = str(a.get("text_preview") or "").strip()
+        if preview:
+            lines.append("--- начало текста файла ---")
+            lines.append(preview[:6000])
+            lines.append("--- конец текста файла ---")
+        elif kind == "image":
+            lines.append("  [изображение: OCR не выполняется, доступно имя файла]")
+        elif kind == "cad":
+            lines.append("  [чертёж AutoCAD: бинарный файл, текст не извлечён]")
+        else:
+            lines.append("  [текстовое содержимое не извлечено]")
+    return "\n".join(lines).strip()
+
+
+def _history_content(m: dict) -> str:
+    """Текст сообщения истории + пометка о вложениях (если были)."""
+    content = str(m.get("content") or "")
+    atts = m.get("attachments") or []
+    if atts:
+        names = ", ".join(str(a.get("filename") or "?") for a in atts)
+        suffix = f"[вложения: {names}]"
+        if suffix not in content:
+            content = (content + " " + suffix).strip()
+    return content
+
+
 def build_learning_messages(
     user_content: str,
     history: list[dict],
@@ -85,7 +128,7 @@ def build_learning_messages(
     tail = [m for m in history if m.get("role") in ("user", "assistant")][-10:]
     for m in tail:
         role = m["role"]
-        content = m.get("content") or ""
+        content = _history_content(m)
         if role == "assistant" and content:
             msgs.append({"role": "assistant", "content": content})
         elif role == "user" and content:
@@ -177,7 +220,7 @@ def build_work_messages(
     msgs: list[dict] = [{"role": "system", "content": system}]
     tail = [m for m in history if m.get("role") in ("user", "assistant")][-10:]
     for m in tail:
-        role, content = m["role"], m.get("content") or ""
+        role, content = m["role"], _history_content(m)
         if content:
             msgs.append({"role": role, "content": content})
     if not msgs or msgs[-1].get("content") != user_content:

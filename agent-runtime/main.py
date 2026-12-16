@@ -398,10 +398,16 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
             continue
 
         history = crm.session_messages(sid, after=0)
+        # текущее (pending) сообщение уже есть в истории — исключаем, чтобы не дублировать;
+        # его вложения передаём в контекст через format_user_content
+        if history and item.get("message_id") and history[-1].get("id") == item["message_id"]:
+            history = history[:-1]
+        user_content = context_builder.format_user_content(
+            item.get("content") or "", item.get("attachments"))
         idx_db = (cfg.get("index") or {}).get("db_path")
         if mode == "learning":
             messages = context_builder.build_learning_messages(
-                item["content"], history, cfg["knowledge"]["root"],
+                user_content, history, cfg["knowledge"]["root"],
                 index_db_path=idx_db)
         else:
             try:
@@ -409,7 +415,7 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
             except requests.RequestException:
                 task_rows = None
             messages = context_builder.build_work_messages(
-                item["content"], history, cfg["knowledge"]["root"], tasks=task_rows,
+                user_content, history, cfg["knowledge"]["root"], tasks=task_rows,
                 index_db_path=idx_db)
         llm_messages: list[dict] = list(messages)
 
