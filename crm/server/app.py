@@ -430,7 +430,7 @@ def api_dashboard():
     if err:
         return err, code
     if u["role"] == "student":
-        student_filter = "AND t.assignee_id=%d" % u["id"]
+        student_filter = "AND assignee_id=%d" % u["id"]
         student_ids = [u["id"]]
     else:
         student_filter = ""
