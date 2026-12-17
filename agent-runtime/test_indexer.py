@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
-from embeddings import EmbeddingUsage
+from embeddings import EmbeddingError, EmbeddingUsage
 from indexer import (
     CHUNK_MAX_TOKENS,
     chunk_markdown,
@@ -45,6 +46,22 @@ class FakeEmbeddingClient:
         self.last_usage = EmbeddingUsage(tokens=tokens, model=self.model,
                                          cost_usd=tokens / 1_000_000 * 0.02)
         return vectors
+
+
+class FailingEmbeddingClient:
+    """Клиент, который всегда падает на эмбеддингах (для проверки атомарности/fallback)."""
+
+    def __init__(self, exc: Exception, *, dim: int = 8,
+                 api_key_env: str | None = None) -> None:
+        self.dim = dim
+        self.model = "text-embedding-3-small"
+        self.last_usage = EmbeddingUsage(model=self.model)
+        self.exc = exc
+        if api_key_env:
+            self.api_key_env = api_key_env
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        raise self.exc
 
 
 class ChunkMarkdownTests(unittest.TestCase):
@@ -292,6 +309,77 @@ class ReindexAllTests(unittest.TestCase):
         self.assertEqual(summary["chunks"], 3)
         self.assertEqual(self.store.stats()["count"], 3)
         self.assertEqual(self.store.search_fts("деформационные швы", 5), [])
+
+    def test_reindex_fts_only_mode(self) -> None:
+        summary = reindex_all(self.store, self.emb, self.root, fts_only=True)
+        self.assertTrue(summary["fts_only"])
+        self.assertEqual(summary["model"], "fts-only")
+        self.assertEqual(summary["chunks"], 4)
+        self.assertEqual(summary["tokens"], 0)
+        self.assertEqual(summary["cost_usd"], 0.0)
+        st = self.store.stats()
+        self.assertEqual(st["count"], 4)
+        self.assertEqual(st["fts_count"], 4)
+        self.assertEqual(st["vec_count"], 0)
+        self.assertEqual(st["model"], "fts-only")
+        # FTS-поиск работает, гибридный не падает при пустом vec_chunks
+        fts = self.store.search_fts("деформационные швы", 5)
+        self.assertTrue(fts)
+        self.assertEqual(fts[0].source, "fts")
+        hyb = self.store.search_hybrid("деформационные швы", [0.1] * 8, 5)
+        self.assertTrue(hyb)
+        self.assertTrue(all(r.source == "fts" for r in hyb))
+
+    def test_reindex_auto_fts_when_key_missing_preserves_index(self) -> None:
+        # сначала обычный индекс с эмбеддингами
+        reindex_all(self.store, self.emb, self.root)
+        self.assertEqual(self.store.stats()["vec_count"], 4)
+        # клиент без ключа в ENV: auto-detect → FTS-only, индекс не обнуляется
+        env_key = "TEST_EMB_MISSING_KEY"
+        os.environ.pop(env_key, None)
+        failing = FailingEmbeddingClient(EmbeddingError("нет ключа"), api_key_env=env_key)
+        summary = reindex_all(self.store, failing, self.root)
+        self.assertTrue(summary["fts_only"])
+        self.assertEqual(summary["chunks"], 4)
+        self.assertEqual(self.store.stats()["count"], 4)
+        self.assertEqual(self.store.stats()["vec_count"], 0)
+        self.assertEqual(self.store.stats()["model"], "fts-only")
+        self.assertTrue(self.store.search_fts("деформационные швы", 5))
+
+    def test_reindex_embedding_error_falls_back_to_fts(self) -> None:
+        env_key = "TEST_EMB_PRESENT_KEY"
+        os.environ[env_key] = "dummy"
+        try:
+            failing = FailingEmbeddingClient(EmbeddingError("HTTP 402"),
+                                             api_key_env=env_key)
+            summary = reindex_all(self.store, failing, self.root)
+        finally:
+            os.environ.pop(env_key, None)
+        self.assertTrue(summary["fts_only"])
+        self.assertEqual(summary["model"], "fts-only")
+        self.assertEqual(self.store.stats()["count"], 4)
+        self.assertEqual(self.store.stats()["vec_count"], 0)
+        self.assertTrue(self.store.search_fts("деформационные швы", 5))
+
+    def test_reindex_error_keeps_old_index_atomic(self) -> None:
+        # старый индекс с эмбеддингами
+        reindex_all(self.store, self.emb, self.root)
+        old_last = self.store.stats()["last_indexed"]
+        self.assertEqual(self.store.stats()["count"], 4)
+        self.assertEqual(self.store.stats()["vec_count"], 4)
+        # не-эмбеддинговая ошибка (например, сбой чтения/записи) — старый индекс цел
+        broken = FailingEmbeddingClient(RuntimeError("boom"))
+        with self.assertRaises(RuntimeError):
+            reindex_all(self.store, broken, self.root)
+        st = self.store.stats()
+        self.assertEqual(st["count"], 4)
+        self.assertEqual(st["vec_count"], 4)
+        self.assertEqual(st["last_indexed"], old_last)
+        self.assertTrue(self.store.search_fts("деформационные швы", 5))
+        # временная БД и её sidecar-файлы убраны
+        base = Path(self.tmp.name)
+        leftovers = [p.name for p in base.iterdir() if ".new" in p.name]
+        self.assertEqual(leftovers, [])
 
 
 if __name__ == "__main__":

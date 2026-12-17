@@ -432,11 +432,22 @@ CREATE TABLE IF NOT EXISTS index_meta (
             for cid, path, chapter, content, book_slug, dist in rows
         ]
 
-    def search_hybrid(self, query: str, embedding: list[float], k: int = 5) -> list[Result]:
+    def search_hybrid(self, query: str, embedding: list[float] | None,
+                      k: int = 5) -> list[Result]:
         if k <= 0:
             return []
         fts_res = self.search_fts(query, k)
-        vec_res = self.search_vector(embedding, k)
+        vec_res: list[Result] = []
+        if embedding is not None:
+            try:
+                vec_count = self._con.execute(
+                    "SELECT COUNT(*) FROM vec_chunks").fetchone()[0]
+                if vec_count:
+                    vec_res = self.search_vector(embedding, k)
+            except Exception:  # noqa: BLE001 — FTS-only индекс / ошибка KNN → только FTS
+                vec_res = []
+        if not vec_res:
+            return fts_res
         return rrf_fuse(fts_res, vec_res, k)
 
     # --- метаданные/статистика ---------------------------------------------
@@ -453,7 +464,10 @@ CREATE TABLE IF NOT EXISTS index_meta (
 
     def stats(self) -> dict:
         meta = dict(self._con.execute("SELECT key, value FROM index_meta").fetchall())
+        # count — реальное число чанков в таблице, а не значение из index_meta
         count = int(self._con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+        fts_count = int(self._con.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0])
+        vec_count = int(self._con.execute("SELECT COUNT(*) FROM vec_chunks").fetchone()[0])
         size = 0
         for suffix in ("", "-wal", "-shm"):
             p = Path(str(self.db_path) + suffix)
@@ -465,12 +479,20 @@ CREATE TABLE IF NOT EXISTS index_meta (
             dim = self.dim
         return {
             "count": count,
+            "fts_count": fts_count,
+            "vec_count": vec_count,
             "last_indexed": meta.get("last_indexed", ""),
             "model": meta.get("model", self.model),
             "dim": dim,
             "stemmer": meta.get("stemmer", self.stemmer),
             "size_mb": round(size / (1024 * 1024), 3),
         }
+
+    def reopen(self) -> None:
+        """Переоткрыть соединение с файлом БД (после атомарной подмены индекса)."""
+        self.close()
+        self._con = self._connect()
+        self._init_schema()
 
     def close(self) -> None:
         try:

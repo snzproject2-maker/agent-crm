@@ -6,8 +6,14 @@
 
 CLI:
     python3 indexer.py --reindex              # полная пересборка индекса knowledge/
+    python3 indexer.py --reindex --fts-only   # только FTS5 (без эмбеддингов)
     python3 indexer.py --file <path>          # один файл (относительно knowledge/ или абсолютный)
     python3 indexer.py --reindex --config PATH
+
+Атомарность: полная пересборка идёт во временную БД (index.new.db), при успехе
+файл атомарно подменяет index.db (os.replace). При ошибке старый индекс остаётся
+нетронутым. Если эмбеддинги недоступны (нет ключа/ошибка API) — автоматический
+fallback на режим FTS-only (chunks + chunks_fts, без vec_chunks).
 
 Учёт: файлов, чанков, токенов эмбеддингов, стоимость
 (text-embedding-3-small: $0.02 / 1M токенов — embeddings.cost_per_1m_usd в config.yaml).
@@ -17,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -229,12 +236,14 @@ def chunk_markdown(path: str, content: str, book_slug: str | None = None,
 # Индексация файлов
 # ---------------------------------------------------------------------------
 
-def index_file(store: VectorStore, embedding_client: EmbeddingClient,
-               path: str | Path, *, knowledge_root: str | Path | None = None) -> dict:
+def index_file(store: VectorStore, embedding_client: EmbeddingClient | None,
+               path: str | Path, *, knowledge_root: str | Path | None = None,
+               fts_only: bool = False) -> dict:
     """Проиндексировать один markdown-файл (идемпотентно).
 
     Порядок: прочитать → chunk_markdown → эмбеддинги (по оригинальному content) →
     удалить старые чанки этого path → upsert (chunks + stemmed_content + vec_chunks).
+    При ``fts_only=True`` эмбеддинги не запрашиваются (vec_chunks не заполняется).
     """
     p = Path(path)
     root = Path(knowledge_root).resolve() if knowledge_root is not None else None
@@ -255,7 +264,15 @@ def index_file(store: VectorStore, embedding_client: EmbeddingClient,
     if not chunks:
         store.delete_by_path(rel)
         return {"path": rel, "chunks": 0, "tokens": 0, "cost_usd": 0.0,
-                "model": getattr(embedding_client, "model", "")}
+                "model": "fts-only" if fts_only else getattr(embedding_client, "model", "")}
+
+    if fts_only:
+        for ch in chunks:
+            ch.stemmed_content = stem_text(ch.content)
+        store.delete_by_path(rel)
+        store.upsert(chunks)
+        return {"path": rel, "chunks": len(chunks), "tokens": 0, "cost_usd": 0.0,
+                "model": "fts-only"}
 
     texts = [c.content for c in chunks]
     vectors = embedding_client.embed(texts)
@@ -280,10 +297,102 @@ def _emit_event(events_db: str | Path | None, event_type: str, payload: dict) ->
         print(f"WARN: не удалось записать событие [index] в events: {exc}")
 
 
-def reindex_all(store: VectorStore, embedding_client: EmbeddingClient,
+def _remove_db_sidecars(path: str | Path, *, include_main: bool = False) -> None:
+    """Удалить служебные файлы SQLite (-wal/-shm) и, опционально, основной файл."""
+    suffixes = ("", "-wal", "-shm") if include_main else ("-wal", "-shm")
+    for suffix in suffixes:
+        p = Path(str(path) + suffix)
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _embeddings_available(embedding_client: EmbeddingClient | None) -> tuple[bool, str]:
+    """Проверить, настроен ли клиент эмбеддингов (без сетевого вызова)."""
+    if embedding_client is None:
+        return False, "клиент эмбеддингов не задан"
+    env_key = getattr(embedding_client, "api_key_env", None)
+    if env_key and not os.environ.get(env_key, "").strip():
+        return False, f"{env_key} не задан в ENV"
+    return True, ""
+
+
+def _build_index_tmp(store: VectorStore, tmp_path: Path,
+                     embedding_client: EmbeddingClient | None,
+                     files: list[Path], root: Path, *,
+                     fts_only: bool) -> dict:
+    """Собрать новый индекс во временной БД (старый индекс не трогается)."""
+    _remove_db_sidecars(tmp_path, include_main=True)
+    model = "fts-only" if fts_only else getattr(embedding_client, "model", "")
+    tmp_store = SQLiteVecStore(tmp_path, model=model, dim=getattr(store, "dim", 1536),
+                               stemmer=getattr(store, "stemmer", "russian"))
+    total_chunks = 0
+    total_tokens = 0
+    total_cost = 0.0
+    try:
+        for f in files:
+            res = index_file(tmp_store, embedding_client, f, knowledge_root=root,
+                             fts_only=fts_only)
+            total_chunks += res["chunks"]
+            total_tokens += res["tokens"]
+            total_cost += res["cost_usd"]
+            if res["model"]:
+                model = res["model"]
+            print(f"  {res['chunks']:>3} чанк(ов) | {res['tokens']:>6} ток. | {res['path']}")
+
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        meta_upd: dict = {"last_indexed": now, "count": total_chunks, "model": model}
+        dim = getattr(embedding_client, "dim", None)
+        if dim and not fts_only:
+            meta_upd["dim"] = dim
+        tmp_store.set_meta(**meta_upd)
+        tmp_store.close()
+    except BaseException:
+        tmp_store.close()
+        _remove_db_sidecars(tmp_path, include_main=True)
+        raise
+    # WAL закрытой временной БД не должен переехать вместе с файлом
+    _remove_db_sidecars(tmp_path)
+
+    return {
+        "files": len(files),
+        "chunks": total_chunks,
+        "tokens": total_tokens,
+        "cost_usd": round(total_cost, 6),
+        "model": model,
+        "last_indexed": now,
+    }
+
+
+def _replace_index_file(store: VectorStore, tmp_path: Path, db_path: Path) -> None:
+    """Атомарно подменить db_path собранным tmp_path и переоткрыть store."""
+    store.close()
+    try:
+        # остатки WAL/SHM старого индекса не должны применяться к новому файлу
+        _remove_db_sidecars(db_path)
+        os.replace(tmp_path, db_path)
+    except BaseException:
+        _remove_db_sidecars(tmp_path, include_main=True)
+        raise
+    finally:
+        reopen = getattr(store, "reopen", None)
+        if callable(reopen):
+            reopen()
+
+
+def reindex_all(store: VectorStore, embedding_client: EmbeddingClient | None,
                 knowledge_root: str | Path, *,
-                events_db: str | Path | None = None) -> dict:
-    """Полная пересборка индекса по всем .md в knowledge/ (INDEX.md пропускается)."""
+                events_db: str | Path | None = None,
+                fts_only: bool = False) -> dict:
+    """Полная пересборка индекса по всем .md в knowledge/ (INDEX.md пропускается).
+
+    Сборка идёт во временную БД (``<db>.new``), затем файл атомарно подменяет
+    целевой (``os.replace``). При любой ошибке старый индекс остаётся нетронутым.
+    Если эмбеддинги недоступны (нет ключа или ошибка API) — автоматический
+    fallback на FTS-only (chunks + chunks_fts, без vec_chunks).
+    """
     root = Path(knowledge_root).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"knowledge root не найден: {root}")
@@ -292,43 +401,43 @@ def reindex_all(store: VectorStore, embedding_client: EmbeddingClient,
     all_md = sorted(root.rglob("*.md"))
     files = [p for p in all_md if p.name.upper() != "INDEX.MD"]
     skipped = len(all_md) - len(files)
-    store.clear()
 
-    total_chunks = 0
-    total_tokens = 0
-    total_cost = 0.0
-    model = getattr(embedding_client, "model", "")
-    for f in files:
-        res = index_file(store, embedding_client, f, knowledge_root=root)
-        total_chunks += res["chunks"]
-        total_tokens += res["tokens"]
-        total_cost += res["cost_usd"]
-        if res["model"]:
-            model = res["model"]
-        print(f"  {res['chunks']:>3} чанк(ов) | {res['tokens']:>6} ток. | {res['path']}")
+    db_path = Path(store.db_path)
+    tmp_path = db_path.with_name(f"{db_path.stem}.new{db_path.suffix}")
+
+    mode_fts = bool(fts_only)
+    if not mode_fts:
+        ok, reason = _embeddings_available(embedding_client)
+        if not ok:
+            mode_fts = True
+            print(f"WARN: эмбеддинги недоступны ({reason}) — индексация в режиме FTS-only")
+
+    summary: dict | None = None
+    for attempt in (0, 1):
+        try:
+            summary = _build_index_tmp(store, tmp_path, embedding_client, files, root,
+                                       fts_only=mode_fts)
+            break
+        except EmbeddingError as exc:
+            _remove_db_sidecars(tmp_path, include_main=True)
+            if mode_fts or attempt >= 1:
+                raise
+            print(f"WARN: эмбеддинги недоступны ({exc}) — fallback на FTS-only")
+            mode_fts = True
+    if summary is None:  # pragma: no cover — цикл всегда либо вернёт summary, либо бросит
+        raise RuntimeError("reindex_all: не удалось собрать индекс")
+
+    _replace_index_file(store, tmp_path, db_path)
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    meta_upd: dict = {"last_indexed": now, "count": total_chunks, "model": model}
-    dim = getattr(embedding_client, "dim", None)
-    if dim:
-        meta_upd["dim"] = dim
-    store.set_meta(**meta_upd)
-
-    summary = {
-        "files": len(files),
-        "skipped": skipped,
-        "chunks": total_chunks,
-        "tokens": total_tokens,
-        "cost_usd": round(total_cost, 6),
-        "model": model,
-        "elapsed_ms": elapsed_ms,
-        "last_indexed": now,
-    }
+    summary["skipped"] = skipped
+    summary["elapsed_ms"] = elapsed_ms
+    summary["fts_only"] = mode_fts
     _emit_event(events_db, "reindex", {
         "files": summary["files"], "count": summary["chunks"],
         "tokens": summary["tokens"], "cost_usd": summary["cost_usd"],
         "model": summary["model"], "elapsed_ms": elapsed_ms,
+        "mode": "fts-only" if mode_fts else "hybrid",
     })
     return summary
 
@@ -354,6 +463,8 @@ def main(argv: list[str] | None = None) -> int:
         description="Индексация knowledge/ в векторный индекс (sqlite-vec + FTS5)")
     ap.add_argument("--reindex", action="store_true",
                     help="полная пересборка индекса knowledge/")
+    ap.add_argument("--fts-only", action="store_true",
+                    help="индексировать только FTS5 (chunks + chunks_fts, без эмбеддингов)")
     ap.add_argument("--file", metavar="PATH",
                     help="проиндексировать один файл (.md)")
     ap.add_argument("--config", metavar="PATH",
@@ -375,11 +486,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Полная пересборка индекса: knowledge={knowledge_root}")
             print(f"  индекс: {cfg['index_db_path']}")
             summary = reindex_all(store, emb, knowledge_root,
-                                  events_db=cfg.get("crm_db_path"))
+                                  events_db=cfg.get("crm_db_path"),
+                                  fts_only=args.fts_only)
             print("Итог:", json.dumps(summary, ensure_ascii=False))
             return 0
 
-        res = index_file(store, emb, args.file, knowledge_root=knowledge_root)
+        fts_only = args.fts_only
+        if not fts_only:
+            ok, reason = _embeddings_available(emb)
+            if not ok:
+                fts_only = True
+                print(f"WARN: эмбеддинги недоступны ({reason}) — индексация в режиме FTS-only")
+        res = index_file(store, emb, args.file, knowledge_root=knowledge_root,
+                         fts_only=fts_only)
         print("Файл:", json.dumps(res, ensure_ascii=False))
         _emit_event(cfg.get("crm_db_path"), "file", {
             "path": res["path"], "chunks": res["chunks"],

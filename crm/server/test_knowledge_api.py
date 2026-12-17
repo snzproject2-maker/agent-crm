@@ -5,14 +5,21 @@
 Используется Flask test client; сессии ролей ставятся через session_transaction
 (без паролей). Переиндексация запускается реальным фоновым процессом indexer.py
 против локального стаба OpenAI /v1/embeddings.
+
+Изоляция: KB_ROOT / KB_INDEX_DB / KB_REINDEX_LOG / KB_INDEXER_CONFIG
+подменяются на временный каталог (копия knowledge/ + временный index.db и
+config.yaml), поэтому боевой agent-brain/index.db тестами не изменяется.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -82,6 +89,62 @@ class KnowledgeApiTests(unittest.TestCase):
         for need in ("admin", "architect", "student"):
             if need not in cls.uid:
                 raise unittest.SkipTest(f"в crm.db нет активного пользователя роли {need}")
+        cls._isolate_knowledge_paths()
+
+    @classmethod
+    def _isolate_knowledge_paths(cls) -> None:
+        """Увести пути базы знаний/индекса во временный каталог (боевой не трогаем)."""
+        cls._prod_kb = {
+            "KB_ROOT": crm.KB_ROOT,
+            "KB_INDEX_DB": crm.KB_INDEX_DB,
+            "KB_REINDEX_LOG": crm.KB_REINDEX_LOG,
+            "KB_INDEXER_CONFIG": getattr(crm, "KB_INDEXER_CONFIG", None),
+        }
+        cls.tmp = Path(tempfile.mkdtemp(prefix="kb_api_test_"))
+        cls.addClassCleanup(shutil.rmtree, str(cls.tmp), ignore_errors=True)
+        for attr, val in cls._prod_kb.items():
+            cls.addClassCleanup(setattr, crm, attr, val)
+
+        tmp_kb = cls.tmp / "knowledge"
+        shutil.copytree(cls._prod_kb["KB_ROOT"], tmp_kb)
+        tmp_brain = cls.tmp / "agent-brain"
+        tmp_brain.mkdir(parents=True, exist_ok=True)
+        tmp_index = tmp_brain / "index.db"
+        cfg_path = cls.tmp / "config.yaml"
+        cfg = {
+            "knowledge": {"root": str(tmp_kb)},
+            "index": {"db_path": str(tmp_index)},
+            "morphology": {"stemmer": "russian"},
+            "embeddings": {"model": "text-embedding-3-small", "dim": 1536,
+                           "env_key": "OPENAI_API_KEY", "cost_per_1m_usd": 0.02},
+            "crm": {"db_path": str(cls.tmp / "no-crm.db")},
+        }
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+        crm.KB_ROOT = str(tmp_kb)
+        crm.KB_INDEX_DB = str(tmp_index)
+        crm.KB_REINDEX_LOG = str(tmp_brain / "reindex.log")
+        crm.KB_INDEXER_CONFIG = str(cfg_path)
+
+        # начальный временный индекс собираем через стаб эмбеддингов
+        stub = _EmbStub()
+        base_url, srv = stub.start()
+        env = os.environ.copy()
+        env["OPENAI_API_KEY"] = "sk-stub"
+        env["OPENAI_BASE_URL"] = base_url
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(Path(crm.RUNTIME_DIR) / "indexer.py"),
+                 "--reindex", "--config", str(cfg_path)],
+                cwd=crm.RUNTIME_DIR, env=env, capture_output=True,
+                text=True, timeout=90)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "не удалось собрать временный индекс: "
+                + (proc.stdout + proc.stderr)[-1000:])
 
     def _client_for(self, role: str):
         client = crm.app.test_client()
@@ -203,6 +266,13 @@ class KnowledgeApiTests(unittest.TestCase):
             s = crm._kb_read_stats()
             self.assertFalse(s["exists"])
             self.assertEqual(s["count"], 0)
+            h = crm._kb_health()
+            self.assertEqual(h["chunks"], 0)
+            self.assertFalse(h["fts_ok"])
+            self.assertFalse(h["vec_ok"])
+            self.assertTrue(h["stale"])
+            self.assertFalse(h["ok"])
+            self.assertEqual(h["status"], "empty")
         finally:
             crm.KB_INDEX_DB = old
 
@@ -211,10 +281,40 @@ class KnowledgeApiTests(unittest.TestCase):
         html = (HERE / "index.html").read_text(encoding="utf-8")
         for needle in ('data-s="knowledge"', "scr-knowledge", "kbSearch", "kbReindex",
                        "/knowledge/search", "/knowledge/stats", "/knowledge/reindex",
-                       "/knowledge/file", "loadKnowledge"):
+                       "/knowledge/file", "loadKnowledge", "kbWarning",
+                       "Индекс пуст, поиск не работает"):
             self.assertIn(needle, html)
         r = self._client_for("student").get("/")
         self.assertEqual(r.status_code, 200)
+
+    # 7. Health-проверка индекса: /api/health + health в /api/knowledge/stats
+    def test_07_health_endpoint(self) -> None:
+        r = crm.app.test_client().get("/api/health")
+        self.assertEqual(r.status_code, 200)
+        h = r.get_json()
+        for key in ("chunks", "fts_ok", "vec_ok", "last_indexed", "stale"):
+            self.assertIn(key, h)
+        self.assertGreater(h["chunks"], 0)
+        self.assertEqual(h["fts_count"], h["chunks"])
+        self.assertTrue(h["fts_ok"])
+        self.assertTrue(h["vec_ok"])       # временный индекс собран со стаб-эмбеддингами
+        self.assertFalse(h["stale"])
+        self.assertTrue(h["ok"])
+        self.assertEqual(h["status"], "ok")
+        # health включён и в /api/knowledge/stats (используется UI)
+        st = self._client_for("student").get("/api/knowledge/stats").get_json()
+        self.assertIn("health", st)
+        self.assertEqual(st["health"]["chunks"], h["chunks"])
+        # stale при превышении порога свежести
+        old_hours = crm.KB_STALE_HOURS
+        crm.KB_STALE_HOURS = -1
+        try:
+            h2 = crm._kb_health()
+        finally:
+            crm.KB_STALE_HOURS = old_hours
+        self.assertTrue(h2["stale"])
+        self.assertFalse(h2["ok"])
+        self.assertEqual(h2["status"], "degraded")
 
 
 if __name__ == "__main__":

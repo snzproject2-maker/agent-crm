@@ -157,6 +157,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
       <div class="card">
         <h3>Индекс знаний</h3>
         <div id="kbStats" class="sub">загрузка…</div>
+        <div id="kbWarning" class="hidden" style="margin-top:8px"></div>
         <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <button class="btn sm" id="kbReindexBtn" onclick="kbReindex()">⟳ Переиндексировать</button>
           <span id="kbReindexStatus" class="sub"></span>
@@ -1050,12 +1051,27 @@ function loadKnowledge(){
   const btn=document.getElementById('kbReindexBtn');
   btn.style.display=(ME&&ME.role==='admin')?'':'none';
   api('/knowledge/stats').then(j=>{
-    const s=j.stats||{};
+    const s=j.stats||{}, h=j.health||{};
     document.getElementById('kbStats').innerHTML=
       (s.exists===false?'<span class="pill amber">индекса ещё нет</span> · ':'')+
       `фрагментов: <b>${s.count??0}</b> · обновлён: <b>${escHtml(s.last_indexed||'—')}</b> · `+
       `модель: ${escHtml(s.model||'—')} · размерность: ${s.dim||'—'} · `+
-      `стеммер: ${escHtml(s.stemmer||'—')} · ${s.size_mb??0} МБ`;
+      `стеммер: ${escHtml(s.stemmer||'—')} · ${s.size_mb??0} МБ · `+
+      `FTS: ${h.fts_ok?'✅':'❌'} · вектор: ${h.vec_ok?'✅':'❌'}`+
+      (h.stale?' · <span class="pill amber">устарел</span>':'');
+    const warn=document.getElementById('kbWarning');
+    if(!h.index_exists || (h.chunks??s.count??0)===0){
+      warn.innerHTML='<span class="pill amber">⚠ Индекс пуст, поиск не работает. Нажмите «Переиндексировать».</span>';
+      warn.classList.remove('hidden');
+    } else if(h.stale){
+      warn.innerHTML='<span class="pill amber">⚠ Индекс устарел (обновлён '+escHtml(h.age_hours??'?')+' ч назад). Нажмите «Переиндексировать».</span>';
+      warn.classList.remove('hidden');
+    } else if(!h.fts_ok){
+      warn.innerHTML='<span class="pill amber">⚠ FTS-плечо индекса неисправно. Нажмите «Переиндексировать».</span>';
+      warn.classList.remove('hidden');
+    } else {
+      warn.classList.add('hidden'); warn.innerHTML='';
+    }
     const job=j.reindex, st=document.getElementById('kbReindexStatus');
     if(job){
       if(job.status==='running'){

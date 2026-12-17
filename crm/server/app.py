@@ -34,6 +34,9 @@ KB_ROOT = os.path.join(BASE, "knowledge")
 KB_INDEX_DB = os.path.join(BASE, "agent-brain", "index.db")
 KB_REINDEX_LOG = os.path.join(BASE, "agent-brain", "reindex.log")
 RUNTIME_DIR = os.path.join(BASE, "agent-runtime")
+# путь к config.yaml для фонового indexer.py (None — config.yaml рядом с indexer.py;
+# тесты подменяют на временный конфиг, чтобы не трогать боевой индекс)
+KB_INDEXER_CONFIG = None
 # --- чат: вложения пользователя (txt/doc/AutoCAD/картинки) ---------------------
 CHAT_UPLOAD_DIR = os.path.join(SERVER_DIR, "uploads", "chat")
 CHAT_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
@@ -1986,12 +1989,13 @@ def api_agent_events():
 _KB_JOBS: dict[str, dict] = {}
 _KB_LAST_JOB: str | None = None
 _KB_JOBS_LOCK = threading.Lock()
+KB_STALE_HOURS = 24  # индекс старше N часов считается устаревшим (health/stale)
 
 
 def _kb_read_stats() -> dict:
     """Статистика индекса из agent-brain/index.db (read-only)."""
-    out = {"count": 0, "last_indexed": "", "model": "", "dim": 0, "size_mb": 0.0,
-           "stemmer": "", "exists": False}
+    out = {"count": 0, "fts_count": 0, "vec_count": 0, "last_indexed": "",
+           "model": "", "dim": 0, "size_mb": 0.0, "stemmer": "", "exists": False}
     if not os.path.exists(KB_INDEX_DB):
         return out
     out["exists"] = True
@@ -2004,8 +2008,29 @@ def _kb_read_stats() -> dict:
     try:
         con = sqlite3.connect(f"file:{KB_INDEX_DB}?mode=ro", uri=True, timeout=5)
         try:
+            # vec_chunks — виртуальная таблица sqlite-vec: грузим расширение,
+            # без него считаем vec_count=0 (индекс всё равно читается)
+            try:
+                import sqlite_vec  # type: ignore
+                con.enable_load_extension(True)
+                try:
+                    sqlite_vec.load(con)
+                finally:
+                    con.enable_load_extension(False)
+            except Exception:  # noqa: BLE001
+                pass
             meta = {r[0]: r[1] for r in con.execute("SELECT key, value FROM index_meta")}
             out["count"] = int(con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+            try:
+                out["fts_count"] = int(con.execute(
+                    "SELECT COUNT(*) FROM chunks_fts").fetchone()[0])
+            except sqlite3.Error:
+                out["fts_count"] = 0
+            try:
+                out["vec_count"] = int(con.execute(
+                    "SELECT COUNT(*) FROM vec_chunks").fetchone()[0])
+            except sqlite3.Error:
+                out["vec_count"] = 0
         finally:
             con.close()
     except sqlite3.Error as e:
@@ -2019,6 +2044,50 @@ def _kb_read_stats() -> dict:
         out["dim"] = 0
     out["stemmer"] = meta.get("stemmer", "")
     return out
+
+
+def _kb_health() -> dict:
+    """Здоровье базы знаний: чанки/FTS/вектор, свежесть индекса и stale-флаг."""
+    s = _kb_read_stats()
+    chunks = int(s.get("count") or 0)
+    fts_count = int(s.get("fts_count") or 0)
+    vec_count = int(s.get("vec_count") or 0)
+    last_indexed = s.get("last_indexed", "") or ""
+    age_hours = None
+    if last_indexed:
+        try:
+            dt = datetime.strptime(last_indexed, "%Y-%m-%d %H:%M:%S")
+            age_hours = round(max(0.0, (datetime.now() - dt).total_seconds() / 3600.0), 2)
+        except ValueError:
+            age_hours = None
+    stale = (chunks == 0) or (age_hours is None) or (age_hours > KB_STALE_HOURS)
+    fts_ok = bool(s.get("exists")) and chunks > 0 and fts_count == chunks
+    vec_ok = vec_count > 0 and vec_count == chunks
+    ok = bool(s.get("exists")) and chunks > 0 and fts_ok and not stale
+    if ok:
+        status = "ok"
+    elif chunks == 0:
+        status = "empty"
+    else:
+        status = "degraded"
+    return {
+        "ok": ok,
+        "status": status,
+        "chunks": chunks,
+        "fts_count": fts_count,
+        "vec_count": vec_count,
+        "fts_ok": fts_ok,
+        "vec_ok": vec_ok,
+        "last_indexed": last_indexed,
+        "age_hours": age_hours,
+        "stale": stale,
+        "stale_hours": KB_STALE_HOURS,
+        "model": s.get("model", ""),
+        "dim": int(s.get("dim") or 0),
+        "stemmer": s.get("stemmer", ""),
+        "index_exists": bool(s.get("exists")),
+        "error": s.get("error", ""),
+    }
 
 
 def _kb_job_public(job: dict) -> dict:
@@ -2058,6 +2127,12 @@ def _kb_reindex_watcher(job_id: str, proc: "subprocess.Popen", log_path: str) ->
                 job["error"] = error or f"indexer вернул код {rc}"
 
 
+@app.route("/api/health", methods=["GET"])
+def api_health():
+    """Health-проверка базы знаний (без авторизации, для мониторинга/UI)."""
+    return jsonify(_kb_health())
+
+
 @app.route("/api/knowledge/stats", methods=["GET"])
 def api_knowledge_stats():
     u, err, code = require_role()
@@ -2067,7 +2142,7 @@ def api_knowledge_stats():
     with _KB_JOBS_LOCK:
         if _KB_LAST_JOB and _KB_LAST_JOB in _KB_JOBS:
             job = _kb_job_public(_KB_JOBS[_KB_LAST_JOB])
-    return jsonify({"stats": _kb_read_stats(), "reindex": job})
+    return jsonify({"stats": _kb_read_stats(), "health": _kb_health(), "reindex": job})
 
 
 @app.route("/api/knowledge/search", methods=["POST"])
@@ -2134,8 +2209,11 @@ def api_knowledge_reindex():
         with open(KB_REINDEX_LOG, "a", encoding="utf-8") as logf:
             logf.write(f"\n=== {job_id} start ({started}) ===\n")
             logf.flush()
+            cmd = [sys.executable, indexer, "--reindex"]
+            if KB_INDEXER_CONFIG:
+                cmd += ["--config", str(KB_INDEXER_CONFIG)]
             proc = subprocess.Popen(
-                [sys.executable, indexer, "--reindex"],
+                cmd,
                 cwd=RUNTIME_DIR, stdin=subprocess.DEVNULL,
                 stdout=logf, stderr=subprocess.STDOUT)
     except OSError as exc:

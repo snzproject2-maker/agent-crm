@@ -1,6 +1,6 @@
 # Отчёт для архитектора: система «agent-crm» (Второй мозг для агента)
 
-Дата: 2026-12-15 · Репозиторий: github.com/snzproject2-maker/agent-crm (private)
+Дата: 2026-12-15 (обновлено 2026-12-17) · Репозиторий: github.com/snzproject2-maker/agent-crm (private)
 Автор сборки: ИИ-агент + владелец проекта.
 
 ## 1. Назначение системы
@@ -27,9 +27,14 @@ balanced 32/8, agent3d 16/4 (переключение из CRM, /api/vm/apply).
 
 ### 3.1 CRM (Kali, порт 8090)
 - Flask 3 + SQLite (WAL), один процесс, встроенный планировщик (60 с).
-- Файлы: `crm/server/app.py` (~1200 строк), `crm/server/index.html`
-  (SPA, vanilla JS, без внешних зависимостей).
+- Файлы (на 2026-12-17): `crm/server/app.py` — **2284 строки**,
+  `crm/server/index.html` — **1123 строки** (SPA, vanilla JS, без внешних
+  зависимостей). Для сравнения: в отчёте от 15.12 было ~1200 строк app.py,
+  затем добавлены вложения чата, векторный слой/health и др.
 - БД `crm/server/crm.db` (в git не попадает, gitignore).
+- Запуск: systemd-юнит пользователя `crm-server.service`
+  (`~/.config/systemd/user/crm-server.service`), перезапуск:
+  `systemctl --user restart crm-server.service`.
 
 ### 3.2 Схема SQL (SQLite)
 - `users(id, username, display, role[owner|agent|student], password_hash, active, created)`
@@ -64,7 +69,8 @@ balanced 32/8, agent3d 16/4 (переключение из CRM, /api/vm/apply).
 FAQ-автоответы на вопросы ученика, авто-push доски в Gitea/GitHub при
 изменении (по хешу). Всё логируется в events с `[авто]`.
 
-### 3.5 «Второй мозг» агента — ФАЙЛОВЫЙ, не векторный
+### 3.5 «Второй мозг» агента: файловая память + векторный слой + рантайм
+
 Локальный клон репозитория на ноутбуке (`~/agent-brain`):
 - `knowledge/INDEX.md` — карта памяти (точка входа, агент читает только её и нужные файлы, никогда весь репо);
 - `knowledge/student.md`, `decisions.md`, `session-log.md` — профиль ученика, правила, итоги сессий (ротация ≤20 записей, файлы ≤50 КБ);
@@ -72,6 +78,43 @@ FAQ-автоответы на вопросы ученика, авто-push до�
 - `crm/agent/AGENT.md` — системный промпт агента;
 - синхронизация: `scripts/sync-agent.sh` (.bat) — git pull --rebase --autostash + push, flock/lock-файл, timeout 60 с, cron/Планировщик каждые 5 минут. Принцип: инкрементально, без блокировок, раздельные зоны записи (docs — владелец, knowledge — агент, training/student — ученик, crm/board.md — CRM).
 - `crm/board.md` — канбан-доска в формате Obsidian Kanban (генерируется CRM при каждом изменении задач, читается Obsidian у заказчика).
+
+**Векторный слой (`agent-brain/index.db`, derived, gitignored):**
+- SQLite FTS5 с русской Snowball-морфологией (`chunks_fts` по `stemmed_content`)
+  + `sqlite-vec` (`vec_chunks`, cosine, dim 1536 — под `text-embedding-3-small`).
+- Индексатор `agent-runtime/indexer.py` (`--reindex`, `--file`, `--fts-only`):
+  атомарная пересборка во временной БД `index.new.db` + `os.replace`;
+  `index_meta` (`count`, `last_indexed`, `model`) обновляется только после успеха;
+  при отсутствии `OPENAI_API_KEY`/`EmbeddingError` — авто-fallback на FTS-only
+  (`chunks` + `chunks_fts`, без `vec_chunks`, `model="fts-only"`).
+- Поиск `agent-runtime/tools.py::search_knowledge` — гибридный (FTS + вектор, RRF
+  `k_const=60`); при пустом `vec_chunks`/ошибке KNN/недоступных эмбеддингах
+  возвращает только FTS (`source="fts"`).
+- Health: `GET /api/health` (без авторизации) и поле `health` в
+  `GET /api/knowledge/stats`: `chunks`, `fts_count`, `vec_count`, `fts_ok`,
+  `vec_ok`, `last_indexed`, `age_hours`, `stale` (порог `KB_STALE_HOURS=24`),
+  `ok`, `status`; UI «База знаний» показывает предупреждение при пустом/устаревшем
+  индексе.
+- **Состояние на 17.12.2026**: после инцидента (опустевший индекс из-за старого
+  `store.clear()` до эмбеддингов) индекс восстановлен в FTS-only режиме:
+  `chunks=8`, `chunks_fts=8`, `vec_chunks=0`, `model=fts-only`, поиск работает
+  через FTS; векторное плечо ждёт embedding-провайдера (у DeepSeek эмбеддингов
+  нет; нужен `OPENAI_API_KEY` или локальные эмбеддинги).
+
+**Рантайм ИИ-агента (`agent-runtime/`):**
+- `main.py` — цикл агента: профили `learning` (студент) / `work` (архитектор),
+  эскалация (`escalation`), выполнение задач CRM, черновики/подтверждения.
+- `llm_client.py` — HTTP-клиент LLM (OpenAI, Anthropic, `openai_compatible`);
+  провайдеры и роли (`architect`, `student`, `escalation`) берутся из таблиц CRM
+  `llm_providers` / `llm_roles`; **DeepSeek** (`provider: openai_compatible`,
+  `https://api.deepseek.com/v1`, env_key `DEEPSEEK_API_KEY`) — активный провайдер
+  (`deepseek-chat`, `deepseek-flash`, `deepseek-reasoner`), ключи только в ENV.
+- Инструменты: `search_knowledge`, `read_knowledge`, `list_knowledge`,
+  `propose_knowledge`/`finalize_knowledge`, `propose_ingestion`/`finalize_ingestion`,
+  работа с задачами; аудит в `events` (`[agent]`/`[index]`); учёт токенов/стоимости;
+  вложения чата (txt/doc/odt/pdf/dwg/dxf/картинки) с извлечением текста.
+- Тесты: `agent-runtime/test_*.py` (6 файлов) и
+  `crm/server/test_knowledge_api.py` (7 тестов, изолирован от боевого индекса).
 
 ### 3.6 Курс (в CRM и Obsidian)
 Структура: Классы → Главы → Уроки (3 класса, 7 глав, ~21 урок ЛИРЫ).
@@ -100,31 +143,44 @@ Tailscale — в плане (стабильные адреса). Gitea — за�
 - `docs/bugs/sshd-windows-vm.md` — полный разбор отказа sshd на Win10
   22H2 (смешанные версии OpenSSH, привилегии 1314, ACL host-ключей);
   рабочий обход: Win32-OpenSSH 9.5 + задача от SYSTEM + icacls.
-- CRM работает как `python3 crm/server/app.py` (dev-сервер Flask) —
-  нужен systemd-юнит/WSGI.
+- CRM запущена systemd-юнитом пользователя `crm-server.service`
+  (`systemctl --user status crm-server.service`), но внутри — dev-сервер
+  Flask (`app.run`): для продакшена нужен WSGI (gunicorn/waitress) + HTTPS.
+- **Векторное плечо поиска отключено**: индекс в FTS-only режиме
+  (`vec_ok=false`), т.к. нет embedding-провайдера (`OPENAI_API_KEY`
+  отсутствует; DeepSeek эмбеддинги не предоставляет). Поиск работает
+  через FTS5 (Snowball-морфология).
+- `knowledge/` беден контентом: 8 файлов, ~195 токенов; два шаблона
+  `books/mehanika-demo/*` пустые (0 чанков).
 - Kali IP по DHCP.
 
 ## 6. ЧЕГО ЕЩЁ НЕТ (для архитектора)
-- **Векторной БД нет.** Семантическая память агента сейчас файловая
-  (Markdown). Кандидаты для внедрения: SQLite-vec / Chroma (лёгкие,
-  локальные) или Qdrant/pgvector. Сценарий: эмбеддинги конспектов и
-  решений → поиск «похожие ситуации» для агента.
-- Сам ИИ-агент (Claude/GPT-Astra) ещё не подключён — есть клиент и
-  промпт, нет рантайма/цикла запуска.
+- **Реальные эмбеддинги / семантическое плечо**: нужен `OPENAI_API_KEY`
+  или локальные эмбеддинги → `python3 indexer.py --reindex` (гибридный
+  режим) и проверка `vec`/`both`. Сейчас поиск только по FTS.
+- Наполнение `knowledge/` реальными материалами (правила, книги, конспекты).
 - Tailscale, Obsidian у заказчика, уроки модулей 00+ (контент).
 - ЛИРА не установлена в ВМ (образы на флешке, план в docs/operations/windows-vm.md).
 
 ## 7. Рекомендуемые направления доработки
-1. Вынести CRM в сервис (systemd) + HTTPS/авторизация по токенам.
+1. HTTPS/токены/rate-limit для CRM + WSGI вместо dev-сервера (systemd-юнит уже есть).
 2. Миграции SQL (сейчас ALTER-патчи в init_db).
-3. Векторный слой памяти агента (SQLite-vec/Chroma) + RAG-поиск.
-4. Рантайм агента на ноутбуке (планировщик сессий, подключение LLM).
+3. Embedding-провайдер (OpenAI или локальные эмбеддинги) → включить векторное плечо RAG.
+4. Наполнение `knowledge/` и уроков курса; расширение тестов/CI, бэкапы `crm.db`.
 5. Tailscale-сеть и подключение Obsidian заказчика.
-6. Тесты (tests/ пуст), CI, бэкапы (сейчас бэкап = git).
 
 ## 8. Как запустить / проверить
-- CRM: `python3 crm/server/app.py` → http://127.0.0.1:8090
-  (owner/owner123, agent/agent123, student1/student123).
+- CRM: `systemctl --user restart crm-server.service` (или `python3 crm/server/app.py`)
+  → http://127.0.0.1:8090 (owner/owner123, agent/agent123, student1/student123).
+- Health базы знаний: `curl -s http://127.0.0.1:8090/api/health`;
+  статистика/health — `GET /api/knowledge/stats` (admin/architect/student).
+- Переиндексация: `cd agent-runtime && python3 indexer.py --reindex`
+  (гибрид; при недоступности эмбеддингов — авто-FTS-only) или
+  `python3 indexer.py --reindex --fts-only`.
+- Тесты: `cd agent-runtime && for f in test_*.py; do python3 "$f"; done`;
+  `cd crm/server && python3 test_knowledge_api.py` (изолирован от боевого индекса).
+- Рантайм агента: `source ~/.deepseek.env && python3 agent-runtime/main.py --once`
+  (ключ только в ENV, не в репозитории).
 - Клиент агента: `python3 crm/agent/agent_client.py http://<IP>:8090`.
 - ВМ: профили в кабинете → Настройки; RDP 192.168.8.98:3389 (agent/Agent123456!).
 
@@ -138,6 +194,12 @@ Tailscale — в плане (стабильные адреса). Gitea — за�
   snzproject2@gmail.com) и приватный репозиторий
   `snzproject2-maker/agent-crm` — единственный хаб синхронизации.
 - Решения фиксируются в журнале README.md (17 пунктов на 2026-12-15).
+- 15–17.12.2026: подключён рантайм агента (DeepSeek, профили learning/work,
+  `agent-runtime/`), добавлены вложения чата и векторный слой
+  (`agent-brain/index.db`: FTS5 + sqlite-vec, `indexer.py`, гибридный поиск);
+  17.12 после инцидента с опустевшим индексом исправлен `reindex_all`
+  (атомарная подмена + FTS-only fallback), индекс восстановлен в FTS-only
+  режиме, добавлены health-проверка и предупреждение в UI.
 - Ключевые развилки: ЛИРА+САПФИР как единый пакет (LIRA-CAD →
   LIRA-FEM); Linux-first (Mint-хост + Windows-ВМ); Obsidian как
   «аудитория»; CRM на Obsidian Kanban→затем собственная веб-CRM;

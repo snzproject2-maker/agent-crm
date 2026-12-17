@@ -47,8 +47,30 @@ scripts/          вспомогательные скрипты и описан�
 tests/            тестовые сценарии и проверки
 training/         курс обучения архитектора-конструктора (roadmap, уроки, шаблоны)
 crm/              доска задач и правила взаимодействия (Obsidian Kanban + Tasks)
+agent-runtime/    рантайм ИИ-агента: профили learning/work/escalation, DeepSeek,
+                  инструменты knowledge/CRM, аудит, вложения, векторный поиск
+agent-brain/      производный индекс знаний (index.db: FTS5 + sqlite-vec; в git не коммитится)
+knowledge/        база знаний агента (Markdown: правила, принципы, книги, память)
 README.md         описание проекта и журнал решений
 ```
+
+## Рантайм агента, DeepSeek и векторный слой
+
+- `agent-runtime/` — цикл ИИ-агента: чат-профили `learning` (студент) и `work`
+  (архитектор), эскалация, выполнение задач CRM, инструменты `search_knowledge` /
+  `read_knowledge` / `list_knowledge`, учёт токенов и стоимости, аудит в `events`.
+  Провайдеры LLM маршрутизируются ролями из CRM (`llm_providers` / `llm_roles`):
+  OpenAI, Anthropic, **DeepSeek** (`provider: openai_compatible`); ключи — только в ENV.
+- **Векторный слой**: `agent-brain/index.db` (derived, gitignored) — SQLite FTS5
+  с русской Snowball-морфологией (`chunks_fts`) + `sqlite-vec` (`vec_chunks`).
+  Пересборка: `cd agent-runtime && python3 indexer.py --reindex` (атомарно, через
+  временную БД `index.new.db`); при недоступности эмбеддингов — `--fts-only`
+  или авто-fallback на FTS-only (`chunks` + `chunks_fts`, без `vec_chunks`).
+  Поиск `search_knowledge` гибридный (FTS + вектор, RRF), при пустом векторе —
+  только FTS (`source=fts`). Health индекса: `GET /api/health` и `GET /api/knowledge/stats`
+  (`chunks`, `fts_ok`, `vec_ok`, `last_indexed`, `stale`); UI «База знаний»
+  предупреждает, если индекс пуст/устарел. Сейчас индекс восстановлен в FTS-only
+  режиме; векторное плечо ждёт embedding-провайдера (DeepSeek эмбеддинги не даёт).
 
 ## Правила репозитория
 

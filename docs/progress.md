@@ -1,5 +1,64 @@
 # Прогресс проекта «Второй мозг для агента»
 
+## Инцидент с индексом, атомарный reindex и FTS-only (17.12.2026)
+
+### Что случилось
+- 17.12 около 16:48 `agent-brain/index.db` опустел: `chunks=0`, `chunks_fts=0`,
+  `vec_chunks=0`, при этом `index_meta` показывала `count=8` (устаревшая мета),
+  `search_knowledge` возвращал 0 результатов.
+- **Причина**: `reindex_all()` в `agent-runtime/indexer.py` вызывал `store.clear()`
+  до получения эмбеддингов. При отсутствии `OPENAI_API_KEY` клиент эмбеддингов
+  (`embeddings.py`) бросал `EmbeddingError`, процесс выходил с кодом 1, а индекс
+  уже был очищен. `index_meta` не обновлялась (писалась только в конце).
+  Тот же путь срабатывал и по кнопке «Переиндексировать» в CRM.
+
+### Исправлено
+- **Атомарность**: `reindex_all` больше не вызывает `store.clear()`. Новый индекс
+  собирается во временной БД `index.new.db`; при успехе файл атомарно подменяет
+  `index.db` (`os.replace`), `store.reopen()`; при ошибке временная БД удаляется,
+  старый индекс остаётся нетронутым. `index_meta` (`count`, `last_indexed`, `model`)
+  пишется только после успешной сборки.
+- **FTS-only режим**: флаг `--fts-only`; авто-детект отсутствия ключа эмбеддингов
+  в ENV; fallback на FTS-only при `EmbeddingError` (с `WARN` в лог). Индексируются
+  `chunks` + `chunks_fts` (`stemmed_content` через Snowball), `vec_chunks` пуст;
+  `model="fts-only"`, `tokens=0`, `cost_usd=0`.
+- `vector_store.py`: `search_hybrid` при пустом `vec_chunks`/ошибке KNN возвращает
+  только FTS-результаты (`source="fts"`); `stats()` отдаёт реальный `count` из
+  `chunks` + `fts_count`/`vec_count`; добавлен `reopen()`.
+- Добавлены тесты атомарности/fallback в `test_indexer.py` и `test_vector_store.py`.
+
+### Восстановление индекса (FTS-only)
+- Команда: `cd agent-runtime && python3 indexer.py --reindex --fts-only` → exit 0.
+- Результат: `chunks=8`, `chunks_fts=8`, `vec_chunks=0`, `empty stemmed=0`,
+  `index_meta`: `count=8`, `last_indexed=2026-12-17 17:27:14`, `model=fts-only`,
+  `dim=1536`, `stemmer=russian`.
+- Поиск: `tools.search_knowledge("деформационные швы")` →
+  `rules/seysmicheskiy-shov.md`, `source=fts`, `score=3.349371`, глава «Описание».
+  Прямой `search_hybrid` с пустым `vec_chunks` также отдаёт `source=fts`.
+
+### Тесты, health и UI
+- `crm/server/test_knowledge_api.py` изолирован от боевого индекса: `KB_ROOT`,
+  `KB_INDEX_DB`, `KB_REINDEX_LOG`, `KB_INDEXER_CONFIG` подменяются на временные
+  (копия `knowledge/` + временный `config.yaml`); боевой `index.db` не меняется
+  (sha256 до/после совпал). Тесты: 7/7 OK.
+- `GET /api/health` (без авторизации) и поле `health` в `GET /api/knowledge/stats`:
+  `chunks`, `fts_count`, `vec_count`, `fts_ok`, `vec_ok`, `last_indexed`,
+  `age_hours`, `stale` (`chunks==0` или старше `KB_STALE_HOURS=24` ч), `ok`, `status`.
+- UI «База знаний»: при пустом индексе показывает предупреждение
+  «Индекс пуст, поиск не работает. Нажмите «Переиндексировать».», при устаревании
+  или неисправном FTS — соответствующее предупреждение; в статистике — `FTS ✅/❌`
+  и `вектор ✅/❌`.
+- CRM перезапущена (`crm-server.service`, systemd --user); живой `/api/health`:
+  `ok=true, chunks=8, fts_ok=true, vec_ok=false, stale=false, model=fts-only`.
+
+### Что осталось
+- **Векторное плечо (`vec_ok=false`)**: нужен embedding-провайдер — `OPENAI_API_KEY`
+  или локальные эмбеддинги (DeepSeek embeddings не предоставляет). После этого:
+  `python3 indexer.py --reindex` (гибридный режим) → проверить `vec`/`both` на
+  семантических запросах. До этого поиск работает через FTS5-плечо.
+- Наполнить `knowledge/` реальным контентом (сейчас 8 файлов, ~195 токенов;
+  два шаблона `books/mehanika-demo/*` пустые — 0 чанков).
+
 ## Векторный слой — живой диалог с `search_knowledge` (проверка 16.12.2026)
 
 ### Итог коротко

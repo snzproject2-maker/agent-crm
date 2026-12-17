@@ -111,6 +111,31 @@ class StoreTests(unittest.TestCase):
         # RRF: 1/(60+1) + 1/(60+1)
         self.assertAlmostEqual(top.score, round(2 / 61, 6), places=5)
 
+    def test_search_hybrid_without_vectors(self) -> None:
+        # FTS-only чанки: без эмбеддингов (vec_chunks пуст)
+        chunks = [
+            Chunk(id="f#0", path="f.md", content="Деформационные швы армируются",
+                  stemmed_content="деформацион швы армир", book_slug="b",
+                  chapter="Описание", chunk_index=0, tokens=4, embedding=None),
+        ]
+        self.store.upsert(chunks)
+        st = self.store.stats()
+        self.assertEqual(st["count"], 1)
+        self.assertEqual(st["fts_count"], 1)
+        self.assertEqual(st["vec_count"], 0)
+        # гибридный поиск не падает и возвращает FTS-результат
+        res = self.store.search_hybrid("деформационные швы", [1.0, 0.0, 0.0, 0.0], 5)
+        self.assertTrue(res)
+        self.assertEqual(res[0].chunk_id, "f#0")
+        self.assertEqual(res[0].source, "fts")
+        # embedding=None — тоже только FTS
+        res2 = self.store.search_hybrid("деформационные швы", None, 5)
+        self.assertEqual([r.chunk_id for r in res2], ["f#0"])
+
+    def test_stats_count_ignores_stale_meta(self) -> None:
+        self.store.set_meta(count="8")
+        self.assertEqual(self.store.stats()["count"], 0)
+
     def test_delete_by_path(self) -> None:
         self.store.upsert(self._chunks())
         self.store.delete_by_path("b.md")
