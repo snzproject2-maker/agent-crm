@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "read-in-cwd",
+      "write-in-cwd",
+      "read-in-tmp",
+      "write-in-tmp",
+      "delete-in-tmp",
+      "query-git-log",
+      "mutate-git-log",
+      "read-out-cwd",
+      "network"
+    ],
+    "ask": [],
+    "deny": [],
+    "defaultMode": "askAll"
+  }
+}

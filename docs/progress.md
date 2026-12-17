@@ -46,10 +46,21 @@
 - Vision-проверка с реальным OpenAI `gpt-4o`: изображение «CODE 42» → ответ `42`
   (content parts: `text` + `image_url`).
 
+### Переключение ролей на OpenAI и живая проверка vision
+- Роли в CRM переключены: `architect=gpt-4o`, `student=gpt-4o-mini`,
+  `escalation=o1` (события 259–261); провайдер `openai` включён, ключ в ENV
+  (`~/.config/crm-server.env` на Kali и `~/.deepseek.env` на ноутбуке).
+- Живой чат: PNG «CODE 42» загружен в сессию 4 → рантайм на ноутбуке
+  (`agent-runtime.service`) ответил `CODE 42`, событие `chat_reply model=gpt-4o`.
+- Индекс: `vec_ok=true` (8 чанков, `text-embedding-3-small`).
+
+### Политика разрешений DeepCode
+- Добавлен `.deepcode/settings.json` (проектный): `defaultMode: askAll`,
+  в `allow`: `read-in-cwd`, `write-in-cwd`, `read-in-tmp`, `write-in-tmp`,
+  `delete-in-tmp`, `query-git-log`, `mutate-git-log`, `read-out-cwd`, `network`.
+  Удаление в проекте, запись/удаление вне проекта, `mcp`, `unknown` — спрашиваются.
+
 ### Ограничения / что дальше
-- Роли в CRM сейчас смотрят на DeepSeek (`architect=deepseek-chat`), поэтому в
-  живом чате изображения обрабатываются без vision; для vision переключить
-  `architect` на `gpt-4o` (поддержка в коде уже готова).
 - DWG требует конвертации в DXF; сканы PDF без текстового слоя требуют OCR
   (`tesseract` не установлен).
 
