@@ -316,6 +316,34 @@ class KnowledgeApiTests(unittest.TestCase):
         self.assertFalse(h2["ok"])
         self.assertEqual(h2["status"], "degraded")
 
+    # 8. Админский блок «Здоровье системы»: /api/admin/health (только admin) + UI
+    def test_08_admin_health_panel(self) -> None:
+        self.assertEqual(crm.app.test_client().get("/api/admin/health").status_code, 401)
+        for role in ("student", "architect"):
+            r = self._client_for(role).get("/api/admin/health")
+            self.assertEqual(r.status_code, 403, role)
+        r = self._client_for("admin").get("/api/admin/health")
+        self.assertEqual(r.status_code, 200)
+        h = r.get_json()
+        for key in ("checked_at", "overall", "alerts", "crm", "index",
+                    "agent", "queue", "problems"):
+            self.assertIn(key, h)
+        self.assertIn(h["overall"], ("ok", "warn", "error"))
+        self.assertIsInstance(h["alerts"], list)
+        # индекс берётся из временного KB_INDEX_DB (собран в setUpClass)
+        self.assertEqual(h["index"]["chunks"], 8)
+        self.assertTrue(h["index"]["vec_ok"])
+        self.assertTrue(h["crm"]["ok"])
+        for key in ("online", "last_poll_age_sec", "pending", "stalled_count"):
+            self.assertIn(key, h["agent"])
+        self.assertIn("items", h["queue"])
+        self.assertIn("counts", h["problems"])
+        # UI: пункт меню и экран здоровья присутствуют в SPA
+        html = (HERE / "index.html").read_text(encoding="utf-8")
+        for needle in ('data-s="health"', "scr-health", "loadHealth",
+                       "/admin/health", "Здоровье системы"):
+            self.assertIn(needle, html)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -84,6 +84,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
     <a data-s="questions" onclick="show('questions')">💬 Вопросы <span id="qBadge" style="background:var(--red);color:#fff;border-radius:999px;padding:0 7px;font-size:11px;margin-left:4px" class="hidden"></span></a>
     <a data-s="users" onclick="show('users')">👥 Пользователи</a>
     <a data-s="settings" onclick="show('settings')">⚙ Настройки</a>
+    <a data-s="health" onclick="show('health')">🩺 Здоровье</a>
     <div class="who">
       <b id="whoName"></b><br><span id="whoRole"></span>
       <label style="display:block;margin:4px 0"><input type="checkbox" id="ttUserChk" onchange="toggleUserTooltips()"> подсказки</label>
@@ -303,6 +304,37 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
       </div>
     </section>
 
+    <section id="scr-health" class="hidden">
+      <div class="top">
+        <h1>Здоровье системы</h1>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span id="healthChecked" class="sub"></span>
+          <label class="sub"><input type="checkbox" id="healthAuto" checked onchange="healthAutoToggle()"> автообновление 15 с</label>
+          <button class="btn sm" onclick="loadHealth()">⟳ Обновить</button>
+        </div>
+      </div>
+      <div id="healthOverall" class="card" style="margin-bottom:12px"><span class="sub">загрузка…</span></div>
+      <div class="cards">
+        <div class="card"><h3>CRM</h3><div id="hCrm"></div></div>
+        <div class="card"><h3>Индекс знаний</h3><div id="hIndex"></div></div>
+        <div class="card"><h3>Агент (рантайм)</h3><div id="hAgent"></div></div>
+        <div class="card"><h3>Очередь чата</h3><div id="hQueue"></div></div>
+      </div>
+      <div class="grid2">
+        <div class="card"><h3>Проблемы за 24 часа</h3><div id="hProblems"></div></div>
+        <div class="card"><h3>Что проверяется</h3>
+          <div class="sub" style="line-height:1.7">
+            • <b>CRM</b>: доступность API, размер БД и WAL, uptime, открытые сессии.<br>
+            • <b>Индекс знаний</b>: чанки, FTS, векторное плечо, свежесть (stale).<br>
+            • <b>Агент</b>: последний опрос CRM рантаймом (онлайн, если ≤ 30 с).<br>
+            • <b>Очередь чата</b>: сообщения пользователей без ответа; «зависшими» считаются ждущие &gt; 3 мин.<br>
+            • <b>Проблемы</b>: ошибки LLM, сбои записи знаний, лимиты — из журнала событий и ответов агента за 24 ч.
+          </div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:12px"><h3>Зависшие диалоги</h3><div id="hStalled"></div></div>
+    </section>
+
     <button title="Памятка" onclick="show('help')" style="position:fixed;right:16px;bottom:16px;width:38px;height:38px;border-radius:50%;border:none;background:var(--accent);color:#fff;font-size:18px;font-weight:700;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.25);z-index:40">?</button>
   </main>
 </div>
@@ -372,6 +404,7 @@ function login(){
   .catch(e=>document.getElementById('loginErr').textContent=e.message);
 }
 function logout(){api('/logout',{method:'POST'}).finally(()=>{ME=null;document.getElementById('app').classList.add('hidden');document.getElementById('loginWrap').classList.remove('hidden');});}
+let healthTimer=null;
 function enter(){
   document.getElementById('loginWrap').classList.add('hidden');
   document.getElementById('app').classList.remove('hidden');
@@ -380,6 +413,7 @@ function enter(){
   const canUsers=(ME.role==='admin'), canBoard=(ME.role!=='student')||true, canQuestions=(ME.role==='student');
   document.querySelector('a[data-s="users"]').style.display=canUsers?'':'none';
   document.querySelector('a[data-s="settings"]').style.display=(ME.role==='admin')?'':'none';
+  document.querySelector('a[data-s="health"]').style.display=(ME.role==='admin')?'':'none';
   document.getElementById('newTaskBtn').style.display=(ME.role==='student')?'none':'';
   document.getElementById('newQBtn').style.display=canQuestions?'':'none';
   updateQBadge(0);
@@ -396,7 +430,66 @@ function show(name){
   document.querySelectorAll('main section').forEach(s=>s.classList.add('hidden'));
   document.getElementById('scr-'+name).classList.remove('hidden');
   if(chatES){chatES.close();chatES=null;}
-  ({dashboard:loadDashboard,board:loadBoard,chat:loadChat,course:loadCourse,help:loadHelp,knowledge:loadKnowledge,questions:loadQuestions,users:loadUsers,settings:loadSettings}[name])();
+  if(healthTimer){clearInterval(healthTimer);healthTimer=null;}
+  ({dashboard:loadDashboard,board:loadBoard,chat:loadChat,course:loadCourse,help:loadHelp,knowledge:loadKnowledge,questions:loadQuestions,users:loadUsers,settings:loadSettings,health:loadHealth}[name])();
+  if(name==='health' && (document.getElementById('healthAuto')||{}).checked){
+    healthTimer=setInterval(()=>{const s=document.getElementById('scr-health'); if(s && !s.classList.contains('hidden')) loadHealth();},15000);
+  }
+}
+function healthAutoToggle(){
+  if(healthTimer){clearInterval(healthTimer);healthTimer=null;}
+  const s=document.getElementById('scr-health');
+  if((document.getElementById('healthAuto')||{}).checked && s && !s.classList.contains('hidden')){
+    healthTimer=setInterval(loadHealth,15000);
+  }
+}
+function healthFmtDur(sec){
+  sec=Number(sec||0); const d=Math.floor(sec/86400), h=Math.floor(sec%86400/3600), m=Math.floor(sec%3600/60);
+  if(d) return d+' д '+h+' ч'; if(h) return h+' ч '+m+' мин'; return m+' мин';
+}
+function healthFmtAge(sec){
+  if(sec==null) return '—'; sec=Number(sec);
+  if(sec<60) return sec.toFixed(0)+' с назад';
+  if(sec<3600) return (sec/60).toFixed(1)+' мин назад';
+  return (sec/3600).toFixed(1)+' ч назад';
+}
+function loadHealth(){
+  api('/admin/health').then(h=>{
+    const sev=h.overall||'warn';
+    const cls=sev==='ok'?'green':(sev==='warn'?'amber':'red');
+    const label=sev==='ok'?'Всё в порядке':(sev==='warn'?'Есть предупреждения':'Требуется внимание');
+    document.getElementById('healthChecked').textContent='проверено: '+escHtml(h.checked_at||'');
+    const alerts=(h.alerts||[]).map(a=>`<span class="pill ${cls==='green'?'blue':cls}" style="margin:2px 4px 2px 0">${escHtml(a)}</span>`).join('');
+    document.getElementById('healthOverall').innerHTML=
+      `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+         <span class="pill ${cls}" style="font-size:13px;padding:5px 12px">${label}</span>
+         ${alerts||'<span class="sub">замечаний нет</span>'}
+       </div>`;
+    const c=h.crm||{}, ix=h.index||{}, ag=h.agent||{}, q=h.queue||{}, pr=h.problems||{};
+    document.getElementById('hCrm').innerHTML=
+      `<span class="pill green">онлайн</span>
+       <div class="sub" style="margin-top:6px;line-height:1.6">БД: <b>${c.db_size_mb??0}</b> МБ${c.wal_size_mb?` · WAL ${c.wal_size_mb} МБ`:''}<br>
+       uptime: ${healthFmtDur(c.uptime_sec)}<br>сессий открыто: ${c.open_sessions??0} · сообщений: ${c.messages??0}</div>`;
+    document.getElementById('hIndex').innerHTML=
+      `<span class="pill ${ix.ok?'green':(ix.chunks?'amber':'red')}">${ix.ok?'в норме':(ix.chunks?'деградация':'пуст')}</span>
+       <div class="sub" style="margin-top:6px;line-height:1.6">чанков: <b>${ix.chunks??0}</b> · FTS: ${ix.fts_ok?'✅':'❌'} · вектор: ${ix.vec_ok?'✅':'❌'}<br>
+       модель: ${escHtml(ix.model||'—')} · обновлён: ${escHtml(ix.last_indexed||'—')}${ix.stale?' <span class="pill amber">устарел</span>':''}</div>`;
+    document.getElementById('hAgent').innerHTML=
+      `<span class="pill ${ag.online?'green':'amber'}">${ag.online?'онлайн':'нет связи'}</span>
+       <div class="sub" style="margin-top:6px;line-height:1.6">последний опрос: ${ag.last_poll?escHtml(ag.last_poll):'—'}<br>
+       ${ag.last_poll_age_sec!=null?healthFmtAge(ag.last_poll_age_sec):''}</div>`;
+    document.getElementById('hQueue').innerHTML=
+      `<span class="pill ${q.stalled>0?'red':(q.pending>0?'amber':'green')}">${q.stalled>0?('зависло: '+q.stalled):(q.pending>0?('в очереди: '+q.pending):'пусто')}</span>
+       <div class="sub" style="margin-top:6px">ждут ответа агента: ${q.pending??0}</div>`;
+    const stalled=(q.items||[]);
+    document.getElementById('hStalled').innerHTML=stalled.length?
+      stalled.map(s=>`<div class="msg">Сессия #${s.session_id} · ${escHtml(s.user||'')} · ${escHtml(s.mode||'')} · ждёт ${healthFmtAge(s.waiting_sec).replace(' назад','')} <div class="sub">${escHtml(s.message||'')}</div></div>`).join('')
+      : '<p class="sub">Зависших диалогов нет — все сообщения получают ответ.</p>';
+    const counts=pr.counts||{};
+    document.getElementById('hProblems').innerHTML=
+      `<div class="sub" style="margin-bottom:8px">LLM: <b>${counts.llm_errors||0}</b> · запись знаний: <b>${counts.finalize_failed||0}</b> · лимиты: <b>${counts.limits||0}</b> · прочее: <b>${counts.other||0}</b></div>`+
+      ((pr.items||[]).length?pr.items.map(p=>`<div class="msg"><span class="pill ${p.kind==='llm'||p.kind==='llm_warn'?'amber':'red'}">${escHtml(p.kind)}</span> ${escHtml(p.body||'')} <span class="sub">— ${escHtml(p.created||'')}</span></div>`).join(''):'<p class="sub">Проблем за 24 часа не зафиксировано.</p>');
+  }).catch(e=>{ document.getElementById('healthOverall').innerHTML=`<span class="pill red">ошибка: ${escHtml(e.message||e)}</span>`; });
 }
 function loadDashboard(){
   api('/dashboard').then(d=>{

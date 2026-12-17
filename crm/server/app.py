@@ -2683,6 +2683,7 @@ def api_chat_pending():
     u, err, code = require_role("agent", "admin")
     if err:
         return err, code
+    _agent_heartbeat_touch()
     mode = request.args.get("mode", "")
     rows = q("""SELECT s.id session_id, s.user_id, s.role mode, us.display,
                        m.id message_id, m.content, m.created_at
@@ -2919,6 +2920,200 @@ def _kb_reindex_watcher(job_id: str, proc: "subprocess.Popen", log_path: str) ->
 def api_health():
     """Health-проверка базы знаний (без авторизации, для мониторинга/UI)."""
     return jsonify(_kb_health())
+
+
+# --- админский мониторинг («Здоровье системы») -------------------------------------
+_APP_STARTED_TS = time.time()
+_AGENT_HB_KEY = "_agent_last_poll"
+_AGENT_ONLINE_SEC = 30
+_CHAT_STALL_SEC = 180
+
+
+def _agent_heartbeat_touch() -> None:
+    """Отметить опрос CRM рантаймом (индикатор «агент онлайн» в админке)."""
+    try:
+        ts = time.time()
+        row = q1("SELECT value FROM settings WHERE key=?", (_AGENT_HB_KEY,))
+        try:
+            last = float(row["value"]) if row else 0.0
+        except (TypeError, ValueError):
+            last = 0.0
+        if ts - last >= 5.0:
+            q("INSERT INTO settings(key,value) VALUES(?,?) "
+              "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+              (_AGENT_HB_KEY, f"{ts:.3f}"))
+    except Exception:  # noqa: BLE001 — heartbeat не должен ломать чат
+        pass
+
+
+def _crm_health_info() -> dict:
+    info = {"ok": True, "uptime_sec": int(time.time() - _APP_STARTED_TS),
+            "db_size_mb": 0.0, "wal_size_mb": 0.0, "open_sessions": 0,
+            "messages": 0, "events": 0}
+    for key, suffix in (("db_size_mb", ""), ("wal_size_mb", "-wal")):
+        p = DB_PATH + suffix
+        if os.path.exists(p):
+            info[key] = round(os.path.getsize(p) / (1024 * 1024), 3)
+    try:
+        info["open_sessions"] = int(q1(
+            "SELECT COUNT(*) c FROM chat_sessions WHERE status='open'")["c"])
+        info["messages"] = int(q1("SELECT COUNT(*) c FROM chat_messages")["c"])
+        info["events"] = int(q1("SELECT COUNT(*) c FROM events")["c"])
+    except Exception as exc:  # noqa: BLE001
+        info["ok"] = False
+        info["error"] = str(exc)
+    return info
+
+
+def _agent_health_info() -> dict:
+    out = {"online": False, "last_poll": "", "last_poll_age_sec": None,
+           "pending": 0, "stalled_count": 0, "stalled": []}
+    try:
+        row = q1("SELECT value FROM settings WHERE key=?", (_AGENT_HB_KEY,))
+        if row:
+            ts = float(row["value"])
+            age = max(0.0, time.time() - ts)
+            out["last_poll_age_sec"] = round(age, 1)
+            out["last_poll"] = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+            out["online"] = age <= _AGENT_ONLINE_SEC
+    except (TypeError, ValueError):
+        pass
+    rows = q("""SELECT s.id session_id, s.role mode, us.display, m.id message_id,
+                       m.content, m.created_at
+                FROM chat_sessions s
+                JOIN users us ON us.id = s.user_id
+                JOIN chat_messages m ON m.session_id = s.id
+                WHERE s.status = 'open'
+                  AND m.id = (SELECT MAX(id) FROM chat_messages WHERE session_id = s.id)
+                  AND m.role = 'user'
+                ORDER BY m.id""")
+    now_dt = datetime.now()
+    for r in rows:
+        out["pending"] += 1
+        wait_sec = None
+        created = str(r.get("created_at") or "")
+        try:
+            dt = datetime.strptime(created, "%Y-%m-%d %H:%M")
+            wait_sec = round(max(0.0, (now_dt - dt).total_seconds()))
+        except ValueError:
+            wait_sec = None
+        if wait_sec is not None and wait_sec > _CHAT_STALL_SEC:
+            out["stalled"].append({
+                "session_id": r["session_id"], "user": r["display"],
+                "mode": r["mode"], "waiting_sec": int(wait_sec),
+                "message": str(r.get("content") or "")[:160],
+                "created_at": created, "message_id": r["message_id"],
+            })
+    out["stalled_count"] = len(out["stalled"])
+    return out
+
+
+def _recent_problems_info() -> dict:
+    """Ошибки/деградации за последние 24 часа: события CRM + ответы агента."""
+    cutoff = (datetime.now() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M")
+    counts = {"llm_errors": 0, "finalize_failed": 0, "limits": 0, "other": 0}
+    items: list[dict] = []
+    for e in q("SELECT id, body, created FROM events WHERE created >= ? ORDER BY id DESC",
+               (cutoff,)):
+        body = str(e.get("body") or "")
+        low = body.lower()
+        kind = None
+        if "llm недоступен" in low:
+            kind = "llm"
+        elif "finalize_failed" in low:
+            kind = "finalize_failed"
+        elif any(k in low for k in ("limit_exceeded", "tool_limit", "token_limit")):
+            kind = "limit"
+        elif any(k in body for k in ("ОШИБКА", "Traceback")):
+            kind = "other"
+        if not kind:
+            continue
+        if kind == "llm":
+            counts["llm_errors"] += 1
+        elif kind == "finalize_failed":
+            counts["finalize_failed"] += 1
+        elif kind == "limit":
+            counts["limits"] += 1
+        else:
+            counts["other"] += 1
+        items.append({"source": "event", "id": e["id"], "created": e["created"],
+                      "kind": kind, "body": body[:240]})
+    for m in q("SELECT id, content, created_at FROM chat_messages "
+               "WHERE role='assistant' AND created_at >= ? "
+               "AND content LIKE '%LLM недоступен%' ORDER BY id DESC LIMIT 10",
+               (cutoff,)):
+        counts["llm_errors"] += 1
+        items.append({"source": "chat", "id": m["id"], "created": m["created_at"],
+                      "kind": "llm_warn", "body": str(m.get("content") or "")[:240]})
+    items.sort(key=lambda x: (str(x.get("created") or ""), int(x.get("id") or 0)),
+               reverse=True)
+    return {"window_hours": 24, "counts": counts,
+            "total": sum(counts.values()), "items": items[:12]}
+
+
+def _admin_health() -> dict:
+    idx = _kb_health()
+    crm_info = _crm_health_info()
+    agent = _agent_health_info()
+    problems = _recent_problems_info()
+    level = 0
+    alerts: list[str] = []
+
+    def add(lvl: int, text: str) -> None:
+        nonlocal level
+        level = max(level, lvl)
+        alerts.append(text)
+
+    if not crm_info.get("ok"):
+        add(2, "CRM: ошибка доступа к БД")
+    if not idx.get("index_exists"):
+        add(2, "Индекс знаний отсутствует")
+    elif idx.get("chunks", 0) == 0:
+        add(2, "Индекс знаний пуст — поиск не работает")
+    else:
+        if not idx.get("fts_ok"):
+            add(2, "FTS-плечо индекса неисправно")
+        if idx.get("stale"):
+            add(1, "Индекс знаний устарел")
+        if not idx.get("vec_ok"):
+            add(1, "Векторное плечо недоступно (vec_ok=false)")
+    if not agent["online"]:
+        add(1, "Агент не опрашивает CRM (рантайм офлайн или не запущен)")
+    if agent["stalled_count"]:
+        add(2, f"Зависшие диалоги: {agent['stalled_count']} (без ответа > {_CHAT_STALL_SEC} с)")
+    elif agent["pending"]:
+        add(1, f"В очереди чата: {agent['pending']} сообщ.")
+    if problems["counts"].get("llm_errors"):
+        add(1, f"Ошибки LLM за 24 ч: {problems['counts']['llm_errors']}")
+    if problems["counts"].get("finalize_failed"):
+        add(1, f"Ошибки записи знаний за 24 ч: {problems['counts']['finalize_failed']}")
+    if problems["counts"].get("limits"):
+        add(1, f"Срабатывали лимиты за 24 ч: {problems['counts']['limits']}")
+    queue = {"pending": agent["pending"], "stalled": agent["stalled_count"],
+             "items": agent["stalled"]}
+    agent_public = {k: v for k, v in agent.items() if k != "stalled"}
+    return {
+        "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "overall": {0: "ok", 1: "warn", 2: "error"}[level],
+        "alerts": alerts,
+        "crm": crm_info,
+        "index": idx,
+        "agent": agent_public,
+        "queue": queue,
+        "problems": problems,
+        "thresholds": {"agent_online_sec": _AGENT_ONLINE_SEC,
+                        "chat_stall_sec": _CHAT_STALL_SEC,
+                        "kb_stale_hours": KB_STALE_HOURS},
+    }
+
+
+@app.route("/api/admin/health", methods=["GET"])
+def api_admin_health():
+    """Админский блок «Здоровье системы» (только admin)."""
+    u, err, code = require_role("admin")
+    if err:
+        return err, code
+    return jsonify(_admin_health())
 
 
 @app.route("/api/knowledge/stats", methods=["GET"])
