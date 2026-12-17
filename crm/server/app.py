@@ -40,10 +40,14 @@ KB_INDEXER_CONFIG = None
 # --- чат: вложения пользователя (txt/doc/AutoCAD/картинки) ---------------------
 CHAT_UPLOAD_DIR = os.path.join(SERVER_DIR, "uploads", "chat")
 CHAT_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+CHAT_EXTRACT_MAX_CHARS = 200_000   # полный извлечённый текст (защита от гигантских файлов)
+CHAT_PREVIEW_CHARS = 8000          # краткий preview для истории/UI
+MAX_ZIP_MEMBER_BYTES = 30 * 1024 * 1024  # защита от zip-бомб (docx/odt/xlsx)
 CHAT_ATTACH_KINDS = {
-    ".txt": "text", ".md": "text", ".csv": "text", ".log": "text",
-    ".json": "text", ".xml": "text",
+    ".txt": "text", ".md": "text", ".csv": "text", ".tsv": "text", ".log": "text",
+    ".json": "text", ".xml": "text", ".yaml": "text", ".yml": "text",
     ".doc": "doc", ".docx": "doc", ".rtf": "doc", ".odt": "doc", ".pdf": "doc",
+    ".xlsx": "doc",
     ".dwg": "cad", ".dxf": "cad",
     ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image",
     ".webp": "image", ".bmp": "image",
@@ -74,8 +78,15 @@ db.execute("""CREATE TABLE IF NOT EXISTS chat_attachments(
     mime TEXT NOT NULL DEFAULT '',
     size INTEGER NOT NULL DEFAULT 0,
     text_preview TEXT NOT NULL DEFAULT '',
+    text_content TEXT NOT NULL DEFAULT '',
+    extract_note TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 )""")
+_acols = [r[1] for r in db.execute("PRAGMA table_info(chat_attachments)").fetchall()]
+if "text_content" not in _acols:
+    db.execute("ALTER TABLE chat_attachments ADD COLUMN text_content TEXT NOT NULL DEFAULT ''")
+if "extract_note" not in _acols:
+    db.execute("ALTER TABLE chat_attachments ADD COLUMN extract_note TEXT NOT NULL DEFAULT ''")
 db.commit()
 
 
@@ -1346,83 +1357,843 @@ def chat_stub_reply(mode: str, content: str):
 
 
 # --- чат: вложения (txt / doc / AutoCAD / картинки) --------------------------------
+def _local_tag(tag: str) -> str:
+    return str(tag).rsplit("}", 1)[-1]
+
+
+def _normalize_extracted(text: str) -> str:
+    """Убрать управляющие символы и лишние пробелы/пустые строки."""
+    text = (text or "").replace("\x00", "")
+    text = "".join(ch for ch in text if ch in "\n\t" or ch.isprintable() or ch == " ")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 def _decode_text_bytes(data: bytes) -> str:
-    for enc in ("utf-8-sig", "utf-8", "cp1251", "utf-16"):
+    """Декодировать текстовые байты (UTF-8/UTF-16/cp1251), выбирая лучший вариант."""
+    if not data:
+        return ""
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data.decode("utf-8-sig", errors="replace")
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    sample = data[:4096]
+    if len(sample) >= 16:
+        even_zero = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
+        odd_zero = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
+        half = max(1, len(sample) // 2)
+        if odd_zero / half > 0.3 and even_zero / half < 0.05:
+            return data.decode("utf-16le", errors="replace")
+        if even_zero / half > 0.3 and odd_zero / half < 0.05:
+            return data.decode("utf-16be", errors="replace")
+    candidates: list[tuple[int, str]] = []
+    for enc in ("utf-8", "cp1251"):
         try:
             t = data.decode(enc)
-            if t.count("\ufffd") < 5:
-                return t
         except (UnicodeDecodeError, UnicodeError):
             continue
+        bad = t.count("\ufffd") * 10
+        ctrl = sum(1 for ch in t[:4000] if ord(ch) < 32 and ch not in "\n\r\t")
+        candidates.append((bad + ctrl, t))
+    if candidates:
+        candidates.sort(key=lambda x: x[0])
+        return candidates[0][1]
     return data.decode("utf-8", errors="replace")
 
 
-def _strip_xml_tags(xml_text: str) -> str:
-    t = re.sub(r"(?is)<(script|style).*?</\1>", " ", xml_text)
-    t = re.sub(r"(?i)</(w:p|text:p|text:h|p)>", "\n", t)
-    t = re.sub(r"(?s)<[^>]+>", " ", t)
-    t = re.sub(r"[ \t]+", " ", t)
-    return t
+def _zip_member_text(data: bytes, member: str) -> str:
+    import io
+    import zipfile
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        try:
+            info = z.getinfo(member)
+        except KeyError:
+            return ""
+        if info.file_size > MAX_ZIP_MEMBER_BYTES:
+            raise ValueError(f"элемент архива слишком большой ({info.file_size} байт)")
+        raw = z.read(member)
+    return raw.decode("utf-8", errors="ignore")
+
+
+# --- DOCX ---------------------------------------------------------------------------
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _docx_paragraph_text(p) -> str:
+    parts: list[str] = []
+    for el in p.iter():
+        if el.tag == _W_NS + "t" and el.text:
+            parts.append(el.text)
+        elif el.tag == _W_NS + "tab":
+            parts.append("\t")
+        elif el.tag in (_W_NS + "br", _W_NS + "cr"):
+            parts.append("\n")
+    return "".join(parts).strip()
+
+
+def _docx_table_lines(tbl) -> list[str]:
+    rows: list[str] = []
+    for tr in tbl.findall(_W_NS + "tr"):
+        cells: list[str] = []
+        for tc in tr.findall(_W_NS + "tc"):
+            paras = [_docx_paragraph_text(p) for p in tc.iter(_W_NS + "p")]
+            cells.append(" ".join(x for x in paras if x))
+        if any(cells):
+            rows.append(" | ".join(cells))
+    return rows
+
+
+def _extract_docx(data: bytes) -> str:
+    import xml.etree.ElementTree as ET
+    xml_text = _zip_member_text(data, "word/document.xml")
+    if not xml_text:
+        return ""
+    root = ET.fromstring(xml_text)
+    body = root.find(_W_NS + "body")
+    lines: list[str] = []
+    if body is not None:
+        for child in list(body):
+            if child.tag == _W_NS + "p":
+                t = _docx_paragraph_text(child)
+                if t:
+                    lines.append(t)
+            elif child.tag == _W_NS + "tbl":
+                lines.extend(_docx_table_lines(child))
+    return "\n".join(lines)
+
+
+# --- ODT ----------------------------------------------------------------------------
+def _extract_odt(data: bytes) -> str:
+    import xml.etree.ElementTree as ET
+    xml_text = _zip_member_text(data, "content.xml")
+    if not xml_text:
+        return ""
+    root = ET.fromstring(xml_text)
+    lines: list[str] = []
+
+    def block_text(el) -> str:
+        return "".join(el.itertext()).strip()
+
+    def table_lines(tbl) -> list[str]:
+        rows: list[str] = []
+        for tr in list(tbl):
+            if _local_tag(tr.tag) != "table-row":
+                continue
+            cells: list[str] = []
+            for tc in list(tr):
+                if _local_tag(tc.tag) != "table-cell":
+                    continue
+                texts = [block_text(x) for x in tc.iter()
+                         if _local_tag(x.tag) in ("p", "h")]
+                texts = [x for x in texts if x]
+                cells.append(" ".join(texts))
+            if any(cells):
+                rows.append(" | ".join(cells))
+        return rows
+
+    def walk(node) -> None:
+        for child in list(node):
+            name = _local_tag(child.tag)
+            if name in ("p", "h"):
+                t = block_text(child)
+                if t:
+                    lines.append(t)
+            elif name == "table":
+                lines.extend(table_lines(child))
+            else:
+                walk(child)
+
+    walk(root)
+    return "\n".join(lines)
+
+
+# --- RTF ----------------------------------------------------------------------------
+def _extract_rtf(data: bytes) -> str:
+    text = data.decode("latin-1", errors="ignore")
+    cp = "cp1251"
+    m = re.search(r"\\ansicpg(\d+)", text)
+    if m:
+        cp = {"1251": "cp1251", "1252": "cp1252", "1250": "cp1250",
+              "866": "cp866", "65001": "utf-8"}.get(m.group(1), "cp1251")
+    skip_dest = {"fonttbl", "colortbl", "stylesheet", "info", "pict", "object",
+                 "header", "footer", "footnote", "xmlnstbl", "listtable",
+                 "listoverridetable", "rsidtbl", "generator", "themedata",
+                 "colorschememapping", "latentstyles", "datastore", "fldinst"}
+    out: list[str] = []
+    skip_stack = [False]
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "{":
+            skip_stack.append(skip_stack[-1])
+            i += 1
+            continue
+        if ch == "}":
+            if len(skip_stack) > 1:
+                skip_stack.pop()
+            i += 1
+            continue
+        if ch != "\\":
+            if not skip_stack[-1]:
+                out.append(ch)
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            break
+        c = text[i]
+        if c == "*":
+            skip_stack[-1] = True
+            i += 1
+            continue
+        if c in "\\{}":
+            if not skip_stack[-1]:
+                out.append(c)
+            i += 1
+            continue
+        if c == "'":
+            hx = text[i + 1:i + 3]
+            i += 3
+            if not skip_stack[-1] and re.fullmatch(r"[0-9a-fA-F]{2}", hx or ""):
+                out.append(bytes([int(hx, 16)]).decode(cp, errors="ignore"))
+            continue
+        if c == "~":
+            if not skip_stack[-1]:
+                out.append(" ")
+            i += 1
+            continue
+        if c in "\r\n-":
+            i += 1
+            continue
+        m2 = re.match(r"([a-zA-Z]+)(-?\d+)? ?", text[i:])
+        if not m2:
+            i += 1
+            continue
+        word, arg = m2.group(1), m2.group(2)
+        i += m2.end()
+        if word in skip_dest:
+            skip_stack[-1] = True
+            continue
+        if skip_stack[-1]:
+            continue
+        if word in ("par", "line"):
+            out.append("\n")
+        elif word == "tab":
+            out.append("\t")
+        elif word == "u" and arg:
+            try:
+                code = int(arg)
+                if code < 0:
+                    code += 65536
+                out.append(chr(code))
+                if i < n and text[i] in "? ":
+                    i += 1  # заменитель символа после \uNNNN
+            except ValueError:
+                pass
+    return "".join(out)
+
+
+# --- DOC (старый бинарный Word) ------------------------------------------------------
+def _run_tool(args: list[str], *, path: str | None = None, timeout: int = 25) -> str:
+    import subprocess
+    try:
+        p = subprocess.run(args + ([path] if path else []), capture_output=True,
+                           timeout=timeout)
+        if p.returncode == 0 and p.stdout:
+            return _decode_text_bytes(p.stdout)
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_doc(data: bytes, path: str | None = None) -> str:
+    import shutil
+    if path:
+        for tool in ("antiword", "catdoc"):
+            if shutil.which(tool):
+                out = _run_tool([tool], path=path)
+                if out.strip():
+                    return out
+    # эвристика для бинарного .doc: cp1251 или utf-16le
+    out: list[str] = []
+    seen: set[str] = set()
+    for enc in ("cp1251", "utf-16le"):
+        t = data.decode(enc, errors="ignore")
+        for m in re.finditer(
+                r"[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9 .,;:!?()«»\"'\-]{5,}", t):
+            s = m.group(0).strip()
+            if len(s) >= 6 and s.lower() not in seen:
+                seen.add(s.lower())
+                out.append(s)
+        if out:
+            break
+    return "\n".join(out)
+
+
+# --- PDF ----------------------------------------------------------------------------
+def _pdf_hex_bytes(h: str) -> bytes:
+    h = re.sub(r"\s+", "", h or "")
+    if len(h) % 2:
+        h += "0"
+    try:
+        return bytes.fromhex(h)
+    except ValueError:
+        return b""
+
+
+def _pdf_utf16_value(h: str) -> str:
+    b = _pdf_hex_bytes(h)
+    if not b:
+        return ""
+    if len(b) % 2 == 0:
+        try:
+            return b.decode("utf-16-be", errors="ignore")
+        except UnicodeError:
+            pass
+    return b.decode("latin-1", errors="ignore")
+
+
+def _pdf_parse_cmap(raw: bytes) -> dict[bytes, str]:
+    """Разобрать ToUnicode CMap (bfchar/bfrange) → {код_в_байтах: юникод-строка}."""
+    text = raw.decode("latin-1", errors="ignore")
+    mapping: dict[bytes, str] = {}
+    for m in re.finditer(r"beginbfchar(.*?)endbfchar", text, re.S):
+        for pair in re.finditer(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", m.group(1)):
+            src = _pdf_hex_bytes(pair.group(1))
+            dst = _pdf_utf16_value(pair.group(2))
+            if src and dst:
+                mapping[src] = dst
+    for m in re.finditer(r"beginbfrange(.*?)endbfrange", text, re.S):
+        for rm in re.finditer(
+                r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[(.*?)\])",
+                m.group(1), re.S):
+            start, end, dst, arr = rm.groups()
+            sb, eb = _pdf_hex_bytes(start), _pdf_hex_bytes(end)
+            if not sb or not eb or len(sb) != len(eb):
+                continue
+            s_int = int.from_bytes(sb, "big")
+            e_int = int.from_bytes(eb, "big")
+            if e_int < s_int or e_int - s_int > 4096:
+                continue
+            width = len(sb)
+            if dst:
+                db = _pdf_hex_bytes(dst)
+                if not db:
+                    continue
+                base = int.from_bytes(db, "big")
+                for off in range(e_int - s_int + 1):
+                    code_b = (s_int + off).to_bytes(width, "big")
+                    val = _pdf_utf16_value((base + off).to_bytes(len(db), "big").hex())
+                    if val:
+                        mapping[code_b] = val
+            elif arr:
+                vals = re.findall(r"<([0-9A-Fa-f]+)>", arr)
+                for off, hv in enumerate(vals[: e_int - s_int + 1]):
+                    val = _pdf_utf16_value(hv)
+                    if val:
+                        mapping[(s_int + off).to_bytes(width, "big")] = val
+    return mapping
+
+
+def _pdf_decode_string(b: bytes, cmap: dict[bytes, str]) -> str:
+    if not b:
+        return ""
+    if cmap:
+        widths = sorted({len(k) for k in cmap}, reverse=True)
+        for width in widths:
+            if width <= 0 or len(b) % width:
+                continue
+            parts: list[str] = []
+            ok = 0
+            for j in range(0, len(b), width):
+                code = b[j:j + width]
+                val = cmap.get(code)
+                if val is not None:
+                    parts.append(val)
+                    ok += 1
+            if ok > 0:
+                return "".join(parts)
+    if b.startswith(b"\xfe\xff"):
+        return b[2:].decode("utf-16-be", errors="ignore")
+    if len(b) >= 4 and len(b) % 2 == 0:
+        odd_zero = sum(1 for k in range(1, len(b), 2) if b[k] == 0)
+        if odd_zero >= len(b) // 4:
+            t = b.decode("utf-16-be", errors="ignore")
+            if any(ch.isprintable() for ch in t):
+                return t
+    best, best_score = "", -1
+    for enc in ("cp1251", "latin-1"):
+        t = b.decode(enc, errors="ignore")
+        score = sum(1 for ch in t if ch.isprintable() or ch in "\n\t ")
+        score += sum(1 for ch in t if "А" <= ch <= "я" or "A" <= ch <= "z")
+        if score > best_score:
+            best, best_score = t, score
+    return best
+
+
+def _pdf_scan_content(s: bytes, cmap: dict[bytes, str]) -> list[str]:
+    """Вытащить текстовые операторы Tj/TJ/'/" из распакованного content-потока."""
+    out: list[str] = []
+    pending: list[bytes] = []
+    i, n = 0, len(s)
+    while i < n:
+        b = s[i]
+        if b == 0x28:  # '(' — литеральная строка
+            i += 1
+            buf = bytearray()
+            depth = 1
+            while i < n and depth > 0:
+                ch = s[i]
+                if ch == 0x5C:  # backslash
+                    i += 1
+                    if i >= n:
+                        break
+                    e = s[i]
+                    esc = {0x6E: 10, 0x72: 13, 0x74: 9, 0x62: 8, 0x66: 12,
+                           0x28: 40, 0x29: 41, 0x5C: 92}
+                    if e in esc:
+                        buf.append(esc[e])
+                        i += 1
+                    elif 0x30 <= e <= 0x37:  # восьмеричный код
+                        oct_s = chr(e)
+                        i += 1
+                        while i < n and len(oct_s) < 3 and 0x30 <= s[i] <= 0x37:
+                            oct_s += chr(s[i])
+                            i += 1
+                        buf.append(int(oct_s, 8) & 0xFF)
+                    elif e in (0x0A, 0x0D):
+                        i += 1
+                        if e == 0x0D and i < n and s[i] == 0x0A:
+                            i += 1
+                    else:
+                        buf.append(e)
+                        i += 1
+                elif ch == 0x28:
+                    depth += 1
+                    buf.append(ch)
+                    i += 1
+                elif ch == 0x29:
+                    depth -= 1
+                    i += 1
+                    if depth:
+                        buf.append(ch)
+                else:
+                    buf.append(ch)
+                    i += 1
+            pending.append(bytes(buf))
+            continue
+        if b == 0x3C:  # '<' — hex-строка или словарь '<<'
+            if i + 1 < n and s[i + 1] == 0x3C:
+                j = s.find(b">>", i + 2)
+                i = j + 2 if j != -1 else i + 2
+                continue
+            j = s.find(b">", i + 1)
+            if 0 < j <= i + 4096:
+                hx = re.sub(rb"\s+", b"", s[i + 1:j])
+                try:
+                    pending.append(bytes.fromhex(hx.decode("ascii")))
+                except (ValueError, UnicodeDecodeError):
+                    pass
+                i = j + 1
+                continue
+        if b == 0x2F:  # /Name
+            i += 1
+            while i < n and s[i] not in b" \t\r\n/[]<>(){}%":
+                i += 1
+            continue
+        if b == 0x25 and (i == 0 or s[i - 1] in b"\r\n"):  # комментарий %
+            j = s.find(b"\n", i)
+            i = n if j == -1 else j + 1
+            continue
+        if b in (0x54, 0x27, 0x22):  # Tj / TJ / ' / "
+            if s.startswith(b"TJ", i):
+                if pending:
+                    out.append(_pdf_decode_string(b"".join(pending), cmap))
+                    pending = []
+                i += 2
+                continue
+            m = re.match(rb"Tj|T\*|Td|TD|Tm", s[i:])
+            if m:
+                tok = m.group(0)
+                if tok == b"Tj":
+                    if pending:
+                        out.append(_pdf_decode_string(b"".join(pending), cmap))
+                        pending = []
+                else:
+                    out.append("\n")
+                i += len(tok)
+                continue
+            if b == 0x27:  # ' — новая строка + показать строку
+                if pending:
+                    out.append("\n" + _pdf_decode_string(b"".join(pending), cmap))
+                    pending = []
+                i += 1
+                continue
+            if b == 0x22:  # " — показать строку
+                if pending:
+                    out.append("\n" + _pdf_decode_string(b"".join(pending), cmap))
+                    pending = []
+                i += 1
+                continue
+        i += 1
+    return out
+
+
+def _extract_pdf(data: bytes, path: str | None = None) -> str:
+    import shutil
+    import zlib
+    if path and shutil.which("pdftotext"):
+        out = _run_tool(["pdftotext", "-layout"], path=path, timeout=30)
+        if out.strip():
+            return out
+    streams: list[bytes] = []
+    for m in re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S):
+        raw = m.group(1)
+        try:
+            raw = zlib.decompress(raw)
+        except Exception:
+            pass
+        streams.append(raw)
+    cmap: dict[bytes, str] = {}
+    for s in streams:
+        if b"beginbfchar" in s or b"beginbfrange" in s:
+            cmap.update(_pdf_parse_cmap(s))
+    text_parts: list[str] = []
+    for s in streams:
+        if b"beginbf" in s:
+            continue
+        if not any(k in s for k in (b"BT", b"Tj", b"TJ", b"Td", b"Tm")):
+            continue
+        frags = [x for x in _pdf_scan_content(s, cmap) if x and x.strip()]
+        if frags:
+            text_parts.append("\n".join(frags))
+    return "\n\n".join(text_parts)
+
+
+# --- DXF (AutoCAD ASCII) ------------------------------------------------------------
+_DXF_CONTROL0 = {"SECTION", "ENDSEC", "EOF", "TABLE", "ENDTAB", "BLOCK", "ENDBLK",
+                 "LAYER", "STYLE", "LTYPE", "VPORT", "VIEW", "UCS", "APPID",
+                 "DIMSTYLE", "CLASS", "OBJECTS", "DICTIONARY", "MLINESTYLE"}
+
+
+def _clean_dxf_text(s: str) -> str:
+    s = re.sub(r"\\U\+([0-9A-Fa-f]{4})", lambda m: chr(int(m.group(1), 16)), s)
+    s = s.replace("\\P", "\n").replace("\\~", " ").replace("\\\\", "\\")
+    s = re.sub(r"\\[AaCcFfHhQqTtWw][^;]*;", "", s)  # форматирование MTEXT
+    s = re.sub(r"\\[LlOoKk]", "", s)
+    s = s.replace("{", "").replace("}", "")
+    return s.strip()
+
+
+def _extract_dxf(data: bytes) -> str:
+    if data.startswith(b"AutoCAD Binary DXF"):
+        return ""
+    lines = _decode_text_bytes(data).splitlines()
+    pairs: list[tuple[int, str]] = []
+    i = 0
+    while i + 1 < len(lines):
+        try:
+            code = int(lines[i].strip())
+        except ValueError:
+            i += 1
+            continue
+        pairs.append((code, lines[i + 1].rstrip("\r")))
+        i += 2
+    if not pairs:
+        return ""
+    section = ""
+    expect_section = False
+    cur_entity: str | None = None
+    cur_mtext: list[str] = []
+    expect_layer = False
+    expect_block = False
+    layers: set[str] = set()
+    blocks: list[str] = []
+    inserts: dict[str, int] = {}
+    entity_counts: dict[str, int] = {}
+    texts: list[str] = []
+
+    def close_entity() -> None:
+        nonlocal cur_entity, cur_mtext
+        if cur_entity:
+            entity_counts[cur_entity] = entity_counts.get(cur_entity, 0) + 1
+            if cur_entity == "MTEXT" and cur_mtext:
+                t = _clean_dxf_text("".join(cur_mtext))
+                if t:
+                    texts.append(t)
+        cur_entity = None
+        cur_mtext = []
+
+    for code, val in pairs:
+        v = val.strip()
+        if code == 0:
+            close_entity()
+            up = v.upper()
+            if up == "SECTION":
+                expect_section = True
+            elif up == "ENDSEC":
+                section = ""
+            elif up == "LAYER":
+                expect_layer = True
+            elif up == "BLOCK":
+                expect_block = True
+            elif up == "ENDBLK":
+                expect_block = False
+            elif up == "ATTRIB":
+                cur_entity = "ATTRIB"
+            elif up not in _DXF_CONTROL0 and section in ("ENTITIES", "BLOCKS"):
+                cur_entity = up
+            continue
+        if expect_section and code == 2:
+            section = v.upper()
+            expect_section = False
+            continue
+        if expect_layer and code == 2 and v:
+            layers.add(v)
+            expect_layer = False
+            continue
+        if expect_block and code == 2 and v:
+            blocks.append(v)
+            expect_block = False
+            continue
+        if cur_entity:
+            if code == 8 and v:
+                layers.add(v)
+            if cur_entity == "TEXT" and code == 1 and v:
+                texts.append(_clean_dxf_text(v))
+            elif cur_entity == "MTEXT" and code in (1, 3):
+                cur_mtext.append(val)
+            elif cur_entity == "INSERT" and code == 2 and v:
+                inserts[v] = inserts.get(v, 0) + 1
+            elif cur_entity == "DIMENSION" and code == 1 and v:
+                texts.append(_clean_dxf_text(v))
+    close_entity()
+
+    total = sum(entity_counts.values())
+    parts = [f"DXF-чертёж (ASCII): сущностей {total}"]
+    if layers:
+        parts.append("Слои: " + ", ".join(sorted(layers))[:2000])
+    if blocks:
+        parts.append("Блоки: " + ", ".join(dict.fromkeys(blocks))[:1500])
+    if inserts:
+        parts.append("Вставки блоков: " +
+                     ", ".join(f"{k}×{v}" for k, v in sorted(inserts.items()))[:1500])
+    if entity_counts:
+        parts.append("Состав: " +
+                     ", ".join(f"{k}={v}" for k, v in sorted(entity_counts.items())))
+    uniq_texts = list(dict.fromkeys(t for t in texts if t))
+    if uniq_texts:
+        parts.append(f"Текстовые надписи ({len(uniq_texts)}):")
+        parts.extend("  - " + t.replace("\n", " / ")[:500] for t in uniq_texts[:200])
+    else:
+        parts.append("Текстовых надписей нет")
+    return "\n".join(parts)
+
+
+# --- XLSX ---------------------------------------------------------------------------
+def _extract_xlsx(data: bytes) -> str:
+    import io
+    import zipfile
+    import xml.etree.ElementTree as ET
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        names = set(z.namelist())
+
+        def read_member(name: str) -> str:
+            if name not in names:
+                return ""
+            info = z.getinfo(name)
+            if info.file_size > MAX_ZIP_MEMBER_BYTES:
+                return ""
+            return z.read(name).decode("utf-8", errors="ignore")
+
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            root = ET.fromstring(read_member("xl/sharedStrings.xml"))
+            for si in root:
+                if _local_tag(si.tag) == "si":
+                    shared.append("".join(t.text or "" for t in si.iter()
+                                          if _local_tag(t.tag) == "t"))
+        rel_map: dict[str, str] = {}
+        rels_raw = read_member("xl/_rels/workbook.xml.rels")
+        if rels_raw:
+            for rel in ET.fromstring(rels_raw):
+                rid = rel.attrib.get("Id")
+                target = rel.attrib.get("Target", "")
+                if rid:
+                    rel_map[rid] = target
+        sheets: list[tuple[str, str]] = []
+        wb_raw = read_member("xl/workbook.xml")
+        if wb_raw:
+            for el in ET.fromstring(wb_raw).iter():
+                if _local_tag(el.tag) != "sheet":
+                    continue
+                name = el.attrib.get("name", "Лист")
+                rid = ""
+                for k, v in el.attrib.items():
+                    if k == "r:id" or k.endswith("}id"):
+                        rid = v
+                        break
+                target = rel_map.get(rid, "")
+                if target.startswith("/"):
+                    target = target.lstrip("/")
+                elif target and not target.startswith("xl/"):
+                    target = "xl/" + target
+                sheets.append((name, target))
+        if not sheets:
+            sheets = [(n.rsplit("/", 1)[-1], n) for n in sorted(names)
+                      if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
+        out_lines: list[str] = []
+        for name, path in sheets:
+            if path not in names:
+                continue
+            root = ET.fromstring(read_member(path))
+            out_lines.append(f"### Лист: {name}")
+            for row in root.iter():
+                if _local_tag(row.tag) != "row":
+                    continue
+                cells: list[str] = []
+                for c in list(row):
+                    if _local_tag(c.tag) != "c":
+                        continue
+                    t = c.attrib.get("t", "")
+                    if t == "inlineStr":
+                        val = "".join(x.text or "" for x in c.iter()
+                                      if _local_tag(x.tag) == "t")
+                    else:
+                        v_el = next((x for x in list(c) if _local_tag(x.tag) == "v"), None)
+                        raw = (v_el.text or "").strip() if v_el is not None else ""
+                        if t == "s":
+                            try:
+                                val = shared[int(raw)]
+                            except (ValueError, IndexError):
+                                val = raw
+                        elif t == "b":
+                            val = "TRUE" if raw == "1" else "FALSE"
+                        else:
+                            val = raw
+                    cells.append(val.strip())
+                if any(cells):
+                    out_lines.append(" | ".join(cells).rstrip(" |"))
+        return "\n".join(out_lines)
+
+
+# --- изображения --------------------------------------------------------------------
+def _extract_image_info(data: bytes, ext: str) -> dict:
+    info: dict = {"format": ext.lstrip(".").upper() or "IMG"}
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            info["width"], info["height"] = im.width, im.height
+            info["format"] = im.format or info["format"]
+    except Exception:
+        pass
+    return info
+
+
+def _ocr_image(data: bytes, ext: str, path: str | None = None) -> str:
+    import shutil
+    import subprocess
+    import tempfile
+    if not shutil.which("tesseract"):
+        return ""
+    tmp = None
+    try:
+        p = path
+        if not p:
+            fd, tmp = tempfile.mkstemp(suffix=ext)
+            os.write(fd, data)
+            os.close(fd)
+            p = tmp
+        r = subprocess.run(["tesseract", p, "-", "-l", "rus+eng"],
+                           capture_output=True, timeout=45)
+        if r.returncode in (0, 1) and r.stdout:
+            return _decode_text_bytes(r.stdout).strip()
+    except Exception:
+        pass
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    return ""
+
+
+def _extract_file_text(filename: str, kind: str, data: bytes, *,
+                       path: str | None = None) -> dict:
+    """Извлечь текст из вложения (best-effort, stdlib + опциональные CLI).
+
+    Возвращает {"text": полный текст (до CHAT_EXTRACT_MAX_CHARS), "note": заметка}.
+    """
+    ext = os.path.splitext(filename)[1].lower()
+    text = ""
+    note = ""
+    try:
+        if kind == "image":
+            info = _extract_image_info(data, ext)
+            dims = (f" {info['width']}×{info['height']}"
+                    if info.get("width") and info.get("height") else "")
+            text = _ocr_image(data, ext, path)
+            if text:
+                note = (f"Изображение ({info.get('format', '?')}{dims}): "
+                        f"OCR-текст извлечён ({len(text)} симв.)")
+            else:
+                note = (f"Изображение ({info.get('format', '?')}{dims}): OCR недоступен; "
+                        "анализируется как изображение (vision), если модель его поддерживает")
+        elif ext == ".docx":
+            text = _extract_docx(data)
+            note = f"DOCX: извлечено {len(text)} симв." if text else "DOCX: текст не извлечён"
+        elif ext == ".odt":
+            text = _extract_odt(data)
+            note = f"ODT: извлечено {len(text)} симв." if text else "ODT: текст не извлечён"
+        elif ext == ".rtf":
+            text = _extract_rtf(data)
+            note = f"RTF: извлечено {len(text)} симв." if text else "RTF: текст не извлечён"
+        elif ext == ".doc":
+            text = _extract_doc(data, path)
+            note = (f"DOC: извлечено {len(text)} симв. (эвристика)" if text
+                    else "DOC: текст не извлечён")
+        elif ext == ".pdf":
+            text = _extract_pdf(data, path)
+            note = (f"PDF: извлечено {len(text)} симв." if text
+                    else "PDF: текстовый слой не найден (возможно, скан)")
+        elif ext == ".xlsx":
+            text = _extract_xlsx(data)
+            note = f"XLSX: извлечено {len(text)} симв." if text else "XLSX: данные не извлечены"
+        elif ext == ".dxf":
+            text = _extract_dxf(data)
+            note = ("DXF: структура и надписи извлечены" if text
+                    else "DXF: не удалось разобрать (возможно, бинарный DXF)")
+        elif ext == ".dwg":
+            text = ""
+            note = "DWG: бинарный формат AutoCAD; для анализа конвертируйте в DXF"
+        else:
+            text = _decode_text_bytes(data)
+            note = f"Текст: {len(text)} симв." if text else "Текст не распознан"
+    except Exception as exc:  # noqa: BLE001 — битый файл не должен ломать загрузку
+        text = ""
+        note = f"Не удалось извлечь текст: {str(exc)[:200]}"
+    text = _normalize_extracted(text)[:CHAT_EXTRACT_MAX_CHARS]
+    if not text and not note:
+        note = "Текст не извлечён"
+    return {"text": text, "note": note}
 
 
 def _extract_text_preview(filename: str, kind: str, data: bytes, limit: int = 8000) -> str:
-    """Текстовая выжимка файла для контекста агента (без OCR; best-effort, stdlib)."""
-    ext = os.path.splitext(filename)[1].lower()
-    try:
-        if kind == "image":
-            return ""
-        if ext == ".docx":
-            import io
-            import zipfile
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                raw = z.read("word/document.xml").decode("utf-8", errors="ignore")
-            return re.sub(r"\n\s*\n+", "\n", _strip_xml_tags(raw)).strip()[:limit]
-        if ext == ".odt":
-            import io
-            import zipfile
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                raw = z.read("content.xml").decode("utf-8", errors="ignore")
-            return re.sub(r"\n\s*\n+", "\n", _strip_xml_tags(raw)).strip()[:limit]
-        if ext == ".doc":
-            # старый бинарный Word: эвристика — куски текста из cp1251/utf-16 представления
-            out = []
-            for enc in ("cp1251", "utf-16le"):
-                t = data.decode(enc, errors="ignore")
-                runs = re.findall(r"[\wА-Яа-яЁё][\wА-Яа-яЁё .,;:!?()«»\"'\-]{15,}", t)
-                out.extend(r.strip() for r in runs if r.strip())
-                if out:
-                    break
-            return "\n".join(out)[:limit]
-        if ext == ".rtf":
-            t = data.decode("cp1251", errors="ignore")
-            t = re.sub(r"\\'([0-9a-fA-F]{2})",
-                       lambda m: bytes([int(m.group(1), 16)]).decode("cp1251", errors="ignore"), t)
-            t = re.sub(r"\\par[d]?", "\n", t)
-            t = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", t)
-            t = t.replace("{", "").replace("}", "")
-            return re.sub(r"\n\s*\n+", "\n", t).strip()[:limit]
-        if ext == ".pdf":
-            import zlib
-            chunks = []
-            for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.S):
-                raw = m.group(1)
-                try:
-                    raw = zlib.decompress(raw)
-                except Exception:
-                    pass
-                for tm in re.finditer(rb"\((.{1,200}?)\)\s*Tj", raw):
-                    chunks.append(tm.group(1).decode("latin-1", errors="ignore"))
-            return " ".join(chunks).strip()[:limit]
-        if ext == ".dwg":
-            return ""
-        # текстовые форматы и DXF
-        return _decode_text_bytes(data).strip()[:limit]
-    except Exception:
-        return ""
+    """Совместимая обёртка: только текст (preview) без заметки."""
+    return _extract_file_text(filename, kind, data)["text"][:limit]
 
 
-def _attachments_for_messages(rows: list[dict], with_preview: bool = False) -> list[dict]:
-    """Добавить к сообщениям поле attachments (по message_id)."""
+def _attachments_for_messages(rows: list[dict], with_preview: bool = False,
+                              with_full: bool = False) -> list[dict]:
+    """Добавить к сообщениям поле attachments (по message_id).
+
+    with_preview — краткий текст (history/UI), with_full — полный извлечённый текст
+    (для агента; используется рантаймом при анализе документов).
+    """
     if not rows:
         return rows
     ids = [r["id"] for r in rows]
@@ -1430,10 +2201,14 @@ def _attachments_for_messages(rows: list[dict], with_preview: bool = False) -> l
     att = q(f"SELECT * FROM chat_attachments WHERE message_id IN ({ph}) ORDER BY id", ids)
     by_msg: dict[int, list[dict]] = {}
     for a in att:
+        text_full = a.get("text_content") or a.get("text_preview") or ""
         d = {"id": a["id"], "filename": a["filename"], "kind": a["kind"],
-             "size": a["size"], "mime": a["mime"]}
+             "size": a["size"], "mime": a["mime"],
+             "chars": len(text_full), "note": a.get("extract_note") or ""}
         if with_preview:
-            d["text_preview"] = a.get("text_preview") or ""
+            d["text_preview"] = (a.get("text_preview") or text_full)[:CHAT_PREVIEW_CHARS]
+        if with_full:
+            d["text_content"] = text_full[:CHAT_EXTRACT_MAX_CHARS]
         by_msg.setdefault(a["message_id"], []).append(d)
     for r in rows:
         r["attachments"] = by_msg.get(r["id"], [])
@@ -1467,15 +2242,22 @@ def api_chat_upload():
         return jsonify({"error": f"файл больше {CHAT_UPLOAD_MAX_BYTES // (1024 * 1024)} МБ"}), 413
     os.makedirs(CHAT_UPLOAD_DIR, exist_ok=True)
     stored = f"{int(time.time())}_{secrets.token_hex(4)}{ext}"
-    with open(os.path.join(CHAT_UPLOAD_DIR, stored), "wb") as fh:
+    file_path = os.path.join(CHAT_UPLOAD_DIR, stored)
+    with open(file_path, "wb") as fh:
         fh.write(data)
-    preview = _extract_text_preview(orig, kind, data)
+    extracted = _extract_file_text(orig, kind, data, path=file_path)
+    full_text = (extracted.get("text") or "")[:CHAT_EXTRACT_MAX_CHARS]
+    preview = full_text[:CHAT_PREVIEW_CHARS]
+    note = (extracted.get("note") or "")[:500]
     q("INSERT INTO chat_attachments(message_id, session_id, user_id, filename, stored_name, "
-      "kind, mime, size, text_preview, created_at) VALUES(0,?,?,?,?,?,?,?,?,?)",
-      (sid, u["id"], orig, stored, kind, f.mimetype or "", len(data), preview, now()))
+      "kind, mime, size, text_preview, text_content, extract_note, created_at) "
+      "VALUES(0,?,?,?,?,?,?,?,?,?,?,?)",
+      (sid, u["id"], orig, stored, kind, f.mimetype or "", len(data),
+       preview, full_text, note, now()))
     aid = q1("SELECT last_insert_rowid() id")["id"]
     return jsonify({"ok": True, "attachment": {
-        "id": aid, "filename": orig, "kind": kind, "size": len(data)}}), 201
+        "id": aid, "filename": orig, "kind": kind, "size": len(data),
+        "chars": len(full_text), "has_text": bool(full_text), "note": note}}), 201
 
 
 @app.route("/api/chat/attachment/<int:aid>")
@@ -1913,10 +2695,16 @@ def api_chat_pending():
                   AND m.role = 'user'
                 ORDER BY m.id""", (mode, mode))
     for r in rows:
-        att = q("SELECT id, filename, kind, size, mime, text_preview "
-                "FROM chat_attachments WHERE message_id=? ORDER BY id",
+        att = q("SELECT id, filename, kind, size, mime, text_preview, text_content, "
+                "extract_note FROM chat_attachments WHERE message_id=? ORDER BY id",
                 (r["message_id"],))
-        r["attachments"] = [dict(a) for a in att]
+        out = []
+        for a in att:
+            d = dict(a)
+            d["chars"] = len(a.get("text_content") or a.get("text_preview") or "")
+            d["note"] = a.get("extract_note") or ""
+            out.append(d)
+        r["attachments"] = out
     return jsonify({"pending": rows})
 
 
@@ -1931,7 +2719,7 @@ def api_chat_session_messages(sid):
     after = request.args.get("after", type=int) or 0
     rows = q("SELECT * FROM chat_messages WHERE session_id=? AND id>? ORDER BY id",
              (sid, after))
-    _attachments_for_messages(rows, with_preview=True)
+    _attachments_for_messages(rows, with_preview=True, with_full=True)
     return jsonify({"session": s, "messages": rows})
 
 

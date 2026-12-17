@@ -8,6 +8,34 @@ from __future__ import annotations
 
 from pathlib import Path
 
+# --- вложения чата: бюджеты текста для контекста LLM --------------------------------
+ATTACH_TEXT_BUDGET_CURRENT = 32000   # символов на текущее сообщение (все файлы суммарно)
+ATTACH_TEXT_BUDGET_HISTORY = 12000   # символов на вложения в истории диалога
+ATTACH_HISTORY_LOOKBACK = 3          # сколько последних сообщений с файлами помнить
+MAX_VISION_IMAGES = 4                # максимум изображений к одному сообщению
+MAX_VISION_IMAGE_BYTES = 8 * 1024 * 1024  # максимум размера одного изображения
+
+ATTACHMENT_RULES = (
+    "- Если к сообщению пользователя приложены файлы, их извлечённый текст уже включён "
+    "в сообщение (изображения могут быть переданы отдельно как vision-вложение). "
+    "Анализируй содержимое файлов и ссылайся на имя файла и конкретные фрагменты. "
+    "Если текст помечен как обрезанный — честно скажи об этом.\n"
+)
+
+
+def model_supports_vision(provider: str | None, model: str | None) -> bool:
+    """Поддерживает ли выбранная модель изображения (vision) у провайдера."""
+    m = (model or "").lower()
+    p = (provider or "").lower()
+    if m.startswith(("gpt-4o", "gpt-4.1", "chatgpt-4o")):
+        return p in ("", "openai", "openai_compatible")
+    if p == "openai":
+        return False
+    if p == "anthropic" or (not p and m.startswith("claude")):
+        return m.startswith(("claude-3", "claude-sonnet-4", "claude-opus-4"))
+    return False
+
+
 SYSTEM_LEARNING = """Ты — ИИ-ассистент режима «Обучение» системы «Второй мозг»
 (обучение архитектора-конструктора работе в ЛИРА-САПФИР).
 
@@ -20,7 +48,7 @@ SYSTEM_LEARNING = """Ты — ИИ-ассистент режима «Обуче�
   пользователем в интерфейсе).
 - Если данных не хватает — задай уточняющий вопрос через ask_clarification.
 - Не придумывай содержимое книги — разметка глав описывает только структуру.
-"""
+""" + ATTACHMENT_RULES
 
 
 def knowledge_summary(knowledge_root: str | Path, max_chars: int = 1500) -> str:
@@ -67,35 +95,93 @@ def knowledge_fragments(query: str, knowledge_root: str | Path, *,
     return "\n\n".join(parts)
 
 
-def format_user_content(content: str, attachments: list[dict] | None) -> str:
-    """Дополнить текст сообщения описанием вложений (для контекста LLM)."""
-    if not attachments:
-        return content
-    lines: list[str] = []
-    if content:
-        lines.append(content)
-    lines.append("")
-    lines.append("📎 Вложения пользователя:")
-    for a in attachments:
+def _attachment_raw_text(a: dict) -> str:
+    return str(a.get("text_content") or a.get("text_preview") or "").strip()
+
+
+def _alloc_budget(texts: list[str], total_budget: int) -> list[str]:
+    """Жадное распределение бюджета символов между текстами вложений."""
+    if not texts:
+        return []
+    remaining = max(0, int(total_budget))
+    out: list[str] = []
+    for i, t in enumerate(texts):
+        left = len(texts) - i
+        share = remaining // left if remaining > 0 else 0
+        take = t[:max(0, min(len(t), share))]
+        out.append(take)
+        remaining -= len(take)
+    return out
+
+
+def _attachments_block(attachments: list[dict], *, budget: int,
+                       vision_available: bool = False,
+                       vision_included_ids: set[int] | None = None,
+                       header: str = "📎 Вложения пользователя:") -> tuple[str, int]:
+    """Текстовый блок вложений и число использованных символов текста файлов."""
+    vis_ids = vision_included_ids or set()
+    raws = [_attachment_raw_text(a) for a in attachments]
+    parts = _alloc_budget(raws, budget)
+    lines: list[str] = [header] if header else []
+    used = 0
+    for a, raw, part in zip(attachments, raws, parts):
         name = str(a.get("filename") or "файл")
         kind = str(a.get("kind") or "file")
         try:
             size = int(a.get("size") or 0)
         except (TypeError, ValueError):
             size = 0
-        lines.append(f"- {name} ({kind}, {size} байт)")
-        preview = str(a.get("text_preview") or "").strip()
-        if preview:
-            lines.append("--- начало текста файла ---")
-            lines.append(preview[:6000])
+        note = str(a.get("note") or "").strip()
+        head = f"- {name} ({kind}, {size} байт"
+        if raw:
+            head += f", извлечено {len(raw)} симв."
+        lines.append(head + "):")
+        if note:
+            lines.append(f"  заметка: {note}")
+        if raw and part:
+            lines.append("--- текст файла ---")
+            lines.append(part)
+            used += len(part)
+            if len(part) < len(raw):
+                lines.append(
+                    f"[… текст обрезан: показано {len(part)} из {len(raw)} символов; "
+                    f"файл целиком не помещается в контекст …]")
             lines.append("--- конец текста файла ---")
         elif kind == "image":
-            lines.append("  [изображение: OCR не выполняется, доступно имя файла]")
+            try:
+                aid = int(a.get("id") or 0)
+            except (TypeError, ValueError):
+                aid = 0
+            if aid and aid in vis_ids:
+                lines.append("  [изображение передано модели отдельно (vision) — проанализируй его]")
+            elif vision_available:
+                lines.append("  [изображение не передано (слишком большое или лимит); доступно имя файла]")
+            else:
+                lines.append("  [изображение: OCR/vision недоступны для текущей модели; "
+                             "доступно имя файла]")
         elif kind == "cad":
-            lines.append("  [чертёж AutoCAD: бинарный файл, текст не извлечён]")
+            lines.append("  [чертёж AutoCAD: текстовое содержимое не извлечено]")
         else:
             lines.append("  [текстовое содержимое не извлечено]")
-    return "\n".join(lines).strip()
+    return "\n".join(lines), used
+
+
+def format_user_content(content: str, attachments: list[dict] | None, *,
+                        text_budget: int = ATTACH_TEXT_BUDGET_CURRENT,
+                        vision_available: bool = False,
+                        vision_included_ids: set[int] | None = None) -> str:
+    """Дополнить текст сообщения содержимым вложений (для контекста LLM).
+
+    Полный извлечённый текст (text_content) передаётся в пределах text_budget
+    символов; при обрезке добавляется явная пометка. Для изображений учитывается,
+    переданы ли они модели отдельно как vision-вложение.
+    """
+    if not attachments:
+        return content
+    block, _ = _attachments_block(attachments, budget=text_budget,
+                                  vision_available=vision_available,
+                                  vision_included_ids=vision_included_ids)
+    return (content + "\n\n" + block).strip() if content else block
 
 
 def _history_content(m: dict) -> str:
@@ -110,12 +196,52 @@ def _history_content(m: dict) -> str:
     return content
 
 
+def _history_messages(tail: list[dict], *,
+                      vision_available: bool = False) -> list[dict]:
+    """История диалога; для последних сообщений с файлами — их текст (в бюджете)."""
+    idx_with_atts = [i for i, m in enumerate(tail)
+                     if m.get("role") == "user" and m.get("attachments")]
+    selected = set(idx_with_atts[-ATTACH_HISTORY_LOOKBACK:])
+    remaining = ATTACH_TEXT_BUDGET_HISTORY
+    rendered: dict[int, str] = {}
+    for i in reversed(range(len(tail))):
+        m = tail[i]
+        if i in selected and remaining > 0:
+            block, used = _attachments_block(
+                m.get("attachments") or [], budget=remaining,
+                vision_available=vision_available, header="")
+            base = str(m.get("content") or "")
+            rendered[i] = ((base + "\n\n" + block).strip() if base else block.strip())
+            remaining = max(0, remaining - used)
+        else:
+            rendered[i] = _history_content(m)
+    out: list[dict] = []
+    for i, m in enumerate(tail):
+        if rendered.get(i):
+            out.append({"role": m["role"], "content": rendered[i]})
+    return out
+
+
+def _user_message(user_content: str, user_images: list[dict] | None) -> dict:
+    """Сообщение пользователя: строка или multimodal-массив (text + image_url)."""
+    if not user_images:
+        return {"role": "user", "content": user_content}
+    parts: list[dict] = [{"type": "text", "text": user_content}]
+    for img in user_images:
+        url = img.get("data_url") if isinstance(img, dict) else str(img)
+        if url:
+            parts.append({"type": "image_url", "image_url": {"url": url}})
+    return {"role": "user", "content": parts}
+
+
 def build_learning_messages(
     user_content: str,
     history: list[dict],
     knowledge_root: str | Path,
     *,
     index_db_path: str | Path | None = None,
+    user_images: list[dict] | None = None,
+    vision_available: bool = False,
 ) -> list[dict]:
     """messages для LLM: system + последние сообщения + текущее сообщение."""
     system = (SYSTEM_LEARNING + "\n\nКонтекст базы:\n"
@@ -126,15 +252,10 @@ def build_learning_messages(
         system += "\n\nРелевантные фрагменты knowledge/:\n" + frags
     msgs: list[dict] = [{"role": "system", "content": system}]
     tail = [m for m in history if m.get("role") in ("user", "assistant")][-10:]
-    for m in tail:
-        role = m["role"]
-        content = _history_content(m)
-        if role == "assistant" and content:
-            msgs.append({"role": "assistant", "content": content})
-        elif role == "user" and content:
-            msgs.append({"role": "user", "content": content})
-    if not msgs or msgs[-1].get("content") != user_content:
-        msgs.append({"role": "user", "content": user_content})
+    msgs.extend(_history_messages(tail, vision_available=vision_available))
+    last_content = msgs[-1].get("content") if msgs else None
+    if not msgs or not isinstance(last_content, str) or last_content != user_content:
+        msgs.append(_user_message(user_content, user_images))
     return msgs
 
 
@@ -152,7 +273,7 @@ SYSTEM_WORK = """Ты — ИИ-ассистент режима «Работа» 
 - Задачи обновляй через update_task (статусы in_progress/review) и request_review;
   не трогай завершённые (done) задачи.
 - Если данных не хватает — задай уточняющий вопрос через ask_clarification.
-"""
+""" + ATTACHMENT_RULES
 
 
 def relevant_knowledge_files(knowledge_root: str | Path, query: str,
@@ -207,6 +328,8 @@ def build_work_messages(
     tasks: list[dict] | None = None,
     *,
     index_db_path: str | Path | None = None,
+    user_images: list[dict] | None = None,
+    vision_available: bool = False,
 ) -> list[dict]:
     """messages для профиля work: system (границы + база + релевантные фрагменты +
     контекст задач) + история + текущее сообщение."""
@@ -219,12 +342,10 @@ def build_work_messages(
         system += "\n\nТекущие задачи CRM:\n" + tasks_compact(tasks)
     msgs: list[dict] = [{"role": "system", "content": system}]
     tail = [m for m in history if m.get("role") in ("user", "assistant")][-10:]
-    for m in tail:
-        role, content = m["role"], _history_content(m)
-        if content:
-            msgs.append({"role": role, "content": content})
-    if not msgs or msgs[-1].get("content") != user_content:
-        msgs.append({"role": "user", "content": user_content})
+    msgs.extend(_history_messages(tail, vision_available=vision_available))
+    last_content = msgs[-1].get("content") if msgs else None
+    if not msgs or not isinstance(last_content, str) or last_content != user_content:
+        msgs.append(_user_message(user_content, user_images))
     return msgs
 
 

@@ -28,6 +28,50 @@ class LLMResult:
     cost_usd: float = 0.0
 
 
+def _message_text(content) -> str:
+    """Текст из content (строка или multimodal-массив частей OpenAI)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts = [str(p.get("text") or "") for p in content
+                 if isinstance(p, dict) and p.get("type") == "text"]
+        return "\n".join(t for t in texts if t)
+    return str(content or "")
+
+
+def _anthropic_content(content):
+    """Привести content (строка / OpenAI multimodal) к формату Anthropic."""
+    if isinstance(content, str) or content is None:
+        return content or ""
+    if not isinstance(content, list):
+        return str(content)
+    blocks: list[dict] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text":
+            blocks.append({"type": "text", "text": str(part.get("text") or "")})
+        elif part.get("type") == "image_url":
+            url = str((part.get("image_url") or {}).get("url") or "")
+            m = re.match(r"data:([^;]+);base64,(.+)", url, re.S)
+            if m:
+                blocks.append({"type": "image", "source": {
+                    "type": "base64", "media_type": m.group(1), "data": m.group(2)}})
+    return blocks or ""
+
+
+def _flatten_for_text_only(messages: list[dict]) -> list[dict]:
+    """Для provider'ов без vision: multimodal content → обычный текст."""
+    out: list[dict] = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list):
+            m = dict(m)
+            m["content"] = _message_text(c)
+        out.append(m)
+    return out
+
+
 class LLMClient:
     TIMEOUT = 60
     MAX_RETRIES = 3
@@ -152,7 +196,8 @@ class LLMClient:
         if not key:
             raise LLMError(f"{env_var} не задан в ENV")
         url = base_url.rstrip("/") + "/chat/completions"
-        body: dict = {"model": model, "messages": messages, "max_tokens": 2048}
+        body_msgs = _flatten_for_text_only(messages) if model.startswith("deepseek") else messages
+        body: dict = {"model": model, "messages": body_msgs, "max_tokens": 2048}
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
@@ -185,8 +230,9 @@ class LLMClient:
         if not key:
             raise LLMError("ANTHROPIC_API_KEY не задан в ENV")
         base = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1").rstrip("/")
-        system = "\n".join(m.get("content", "") for m in messages if m.get("role") == "system")
-        msgs = [{"role": m["role"], "content": m.get("content", "")}
+        system = "\n".join(_message_text(m.get("content", ""))
+                           for m in messages if m.get("role") == "system")
+        msgs = [{"role": m["role"], "content": _anthropic_content(m.get("content", ""))}
                 for m in messages if m.get("role") in ("user", "assistant")]
         body: dict = {"model": model, "max_tokens": 1024, "system": system, "messages": msgs}
         if tools:
@@ -215,13 +261,13 @@ class LLMClient:
 
     # --- mock (разработка без API-ключей) ----------------------------------
     def _mock_chat(self, messages, tools, model) -> LLMResult:
-        last_user = next((m.get("content", "") for m in reversed(messages)
-                          if m.get("role") == "user"), "")
+        last_user = _message_text(next((m.get("content", "") for m in reversed(messages)
+                                        if m.get("role") == "user"), ""))
         has_tool_result = any(m.get("role") == "tool" for m in messages)
         search_done = any(m.get("role") == "tool"
                           and "mock_search" in str(m.get("tool_call_id") or "")
                           for m in messages)
-        tin = sum(len(str(m.get("content") or "")) for m in messages) // 4
+        tin = sum(len(_message_text(m.get("content"))) for m in messages) // 4
         low = last_user.lower()
         if model.startswith(("o1", "claude")):
             content = (f"Эскалация ({model}, mock): углублённый ответ на "

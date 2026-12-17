@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import sqlite3
@@ -68,6 +69,13 @@ class CrmClient:
                        params={"after": after}, timeout=15)
         r.raise_for_status()
         return r.json().get("messages", [])
+
+    def attachment_bytes(self, aid: int) -> tuple[bytes, str]:
+        """Скачать файл вложения (для передачи изображений в vision-модель)."""
+        r = self.s.get(self.base + f"/api/chat/attachment/{aid}", timeout=30)
+        r.raise_for_status()
+        mime = (r.headers.get("Content-Type") or "").split(";")[0].strip()
+        return r.content, mime
 
     def agent_reply(self, sid: int, content: str, tool_calls: list | None = None) -> None:
         r = self.s.post(self.base + "/api/chat/agent-reply",
@@ -388,6 +396,7 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
             return execute_work_tool(cfg, crm, state, sid, tc, cards)
 
     route = model_route(model)
+    vision_ok = context_builder.model_supports_vision(route.get("provider"), model)
     for item in crm.pending(mode):
         sid = item["session_id"]
         usage = state.load_usage()
@@ -402,13 +411,43 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
         # его вложения передаём в контекст через format_user_content
         if history and item.get("message_id") and history[-1].get("id") == item["message_id"]:
             history = history[:-1]
+        attachments = item.get("attachments") or []
+        user_images: list[dict] = []
+        vision_ids: set[int] = set()
+        if vision_ok and attachments:
+            for a in attachments:
+                if str(a.get("kind") or "") != "image":
+                    continue
+                if len(user_images) >= context_builder.MAX_VISION_IMAGES:
+                    break
+                try:
+                    aid = int(a.get("id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not aid:
+                    continue
+                try:
+                    blob, mime = crm.attachment_bytes(aid)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[runtime] не удалось скачать изображение #{aid}: {exc}")
+                    continue
+                if not blob or len(blob) > context_builder.MAX_VISION_IMAGE_BYTES:
+                    print(f"[runtime] изображение #{aid} пропущено (размер {len(blob)} байт)")
+                    continue
+                mime = mime or str(a.get("mime") or "image/png")
+                b64 = base64.b64encode(blob).decode("ascii")
+                user_images.append({"data_url": f"data:{mime};base64,{b64}",
+                                    "filename": str(a.get("filename") or f"image-{aid}")})
+                vision_ids.add(aid)
         user_content = context_builder.format_user_content(
-            item.get("content") or "", item.get("attachments"))
+            item.get("content") or "", attachments,
+            vision_available=vision_ok, vision_included_ids=vision_ids)
         idx_db = (cfg.get("index") or {}).get("db_path")
         if mode == "learning":
             messages = context_builder.build_learning_messages(
                 user_content, history, cfg["knowledge"]["root"],
-                index_db_path=idx_db)
+                index_db_path=idx_db, user_images=user_images,
+                vision_available=vision_ok)
         else:
             try:
                 task_rows = crm.tasks()
@@ -416,7 +455,8 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                 task_rows = None
             messages = context_builder.build_work_messages(
                 user_content, history, cfg["knowledge"]["root"], tasks=task_rows,
-                index_db_path=idx_db)
+                index_db_path=idx_db, user_images=user_images,
+                vision_available=vision_ok)
         llm_messages: list[dict] = list(messages)
 
         total_in = total_out = 0
