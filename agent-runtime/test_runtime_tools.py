@@ -146,6 +146,31 @@ class RuntimeToolsTests(unittest.TestCase):
                        context_builder.SYSTEM_EXECUTION):
             self.assertIn("search_knowledge", prompt)
             self.assertIn("read_knowledge", prompt)
+            # правила честности: не врать, объяснять причину отказа
+            self.assertIn("НИКОГДА не выдумывай", prompt)
+            self.assertIn("Удаление файлов и блоков знаний", prompt)
+            self.assertIn("объясни причину", prompt)
+
+    def test_finalize_ingestion_protects_existing_content(self) -> None:
+        chapters = [{"title": "Глава 1. Защита", "start": 1, "end": 5}]
+        fname = tools._chapter_file_text("guard-book", 1, chapters[0])[0]
+        target = Path(self.root) / "books" / "guard-book" / fname
+        # новый файл создаётся шаблоном
+        res = tools.finalize_ingestion(self.root, "guard-book", chapters, confirm=True)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(target.exists())
+        # шаблон без содержания перезаписать можно
+        res2 = tools.finalize_ingestion(self.root, "guard-book", chapters, confirm=True)
+        self.assertTrue(res2["ok"], res2)
+        # появился реальный материал — перезапись запрещена
+        real = target.read_text(encoding="utf-8").replace(
+            "## Описание\n", "## Описание\n\nВажный текст главы.\n")
+        target.write_text(real, encoding="utf-8")
+        res3 = tools.finalize_ingestion(self.root, "guard-book", chapters, confirm=True)
+        self.assertFalse(res3["ok"])
+        self.assertIn("защищены от перезаписи", res3["error"])
+        self.assertIn("владелец/архитектор", res3["error"])
+        self.assertIn("Важный текст главы.", target.read_text(encoding="utf-8"))
 
     # --- search_knowledge: гибрид с эмбеддингами -------------------------------
     def test_search_knowledge_hybrid(self) -> None:

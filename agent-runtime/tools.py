@@ -247,6 +247,21 @@ def _update_index(knowledge_root: Path) -> None:
     index.write_text(text, encoding="utf-8")
 
 
+def _chapter_has_real_content(text: str) -> bool:
+    """Есть ли в файле главы содержательный текст помимо шаблонных заголовков."""
+    body = re.sub(r"^---\s*\n.*?\n---\s*\n?", "", text or "", flags=re.S)
+    template_headers = {
+        "## Описание", "## Когда применять", "## Входы", "## Выходы",
+        "## Ограничения", "## Примеры", "## Связи",
+    }
+    for line in body.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s in template_headers:
+            continue
+        return True
+    return False
+
+
 def finalize_ingestion(knowledge_root: str | Path, book_slug: str,
                        chapters: list[dict], confirm: bool = False,
                        edits: str | None = None) -> dict:
@@ -255,10 +270,33 @@ def finalize_ingestion(knowledge_root: str | Path, book_slug: str,
     root = Path(knowledge_root)
     slug = slugify(book_slug)
     book_dir = root / "books" / slug
-    book_dir.mkdir(parents=True, exist_ok=True)
-    written: list[str] = []
+    # Сначала проверяем все целевые файлы: существующий материал затирать нельзя
+    planned: list[tuple[str, str]] = []
+    protected: list[str] = []
     for i, ch in enumerate(chapters, 1):
         fname, text = _chapter_file_text(slug, i, ch)
+        target = book_dir / fname
+        if target.exists():
+            try:
+                old_text = target.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                old_text = ""
+            if _chapter_has_real_content(old_text):
+                protected.append(f"knowledge/books/{slug}/{fname}")
+        planned.append((fname, text))
+    if protected:
+        return {
+            "ok": False,
+            "error": (
+                "файл(ы) уже содержат материал и защищены от перезаписи: "
+                + ", ".join(protected)
+                + ". Удаление или замену содержимого может выполнить только "
+                  "владелец/архитектор вручную."),
+            "protected": protected,
+        }
+    book_dir.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+    for fname, text in planned:
         (book_dir / fname).write_text(text, encoding="utf-8")
         written.append(f"knowledge/books/{slug}/{fname}")
     _update_index(root)
