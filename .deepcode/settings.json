@@ -5,13 +5,15 @@
       "write-in-cwd",
       "read-in-tmp",
       "write-in-tmp",
-      "delete-in-tmp",
       "query-git-log",
       "mutate-git-log",
       "read-out-cwd",
       "network"
     ],
-    "ask": [],
+    "ask": [
+      "delete-in-cwd",
+      "delete-out-cwd"
+    ],
     "deny": [],
     "defaultMode": "askAll"
   }

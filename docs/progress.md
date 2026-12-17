@@ -57,8 +57,9 @@
 ### Политика разрешений DeepCode
 - Добавлен `.deepcode/settings.json` (проектный): `defaultMode: askAll`,
   в `allow`: `read-in-cwd`, `write-in-cwd`, `read-in-tmp`, `write-in-tmp`,
-  `delete-in-tmp`, `query-git-log`, `mutate-git-log`, `read-out-cwd`, `network`.
-  Удаление в проекте, запись/удаление вне проекта, `mcp`, `unknown` — спрашиваются.
+  `query-git-log`, `mutate-git-log`, `read-out-cwd`, `network`.
+  Удаление (`delete-in-cwd`, `delete-out-cwd`) вынесено в `ask` — требует
+  подтверждения человека; также спрашиваются запись вне проекта, `mcp`, `unknown`.
 
 ### Ограничения / что дальше
 - DWG требует конвертации в DXF; сканы PDF без текстового слоя требуют OCR
