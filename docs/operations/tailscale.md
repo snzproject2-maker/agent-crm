@@ -1,28 +1,28 @@
 # Tailscale — VPN-сеть между тремя машинами
 
-Дата настройки: 2026-12-15 · Аккаунт tailnet: `snzproject2@…` (единый для всех узлов)
+Дата настройки: 2026-12-15 · Аккаунт tailnet: единый для всех узлов
+
+> Конкретные адреса узлов (`100.x.y.z`), логин аккаунта и пароли
+> в публичную/приватную документацию не пишутся — смотрите приватные
+> заметки владельца и `tailscale status` на узле.
 
 ## Зачем
 
-LAN-адреса выдаются по DHCP и уже трижды менялись при смене сети (192.168.8.x,
-10.118.123.x, снова 192.168.8.x). Из-за этого рвались `CRM_BASE_URL` рантайма,
-SSH к ноутбуку и RDP/пробросы к ВМ. Tailscale даёт постоянные адреса
-`100.x.y.z` в любой сети (дом, гости, хотспот) без проброса портов наружу.
+LAN-адреса выдаются по DHCP и уже трижды менялись при смене сети
+(разные подсети `192.168.x.x` и `10.x.x.x`). Из-за этого рвались
+`CRM_BASE_URL` рантайма, SSH к ноутбуку и RDP/пробросы к ВМ.
+Tailscale даёт постоянные адреса `100.x.y.z` в любой сети
+(дом, гости, хотспот) без проброса портов наружу.
 
 ## Узлы tailnet
 
-| Узел | ОС | Tailscale IP | Установка / версия | Служба |
-|---|---|---|---|---|
-| `net` (Kali) | Linux | **100.105.72.95** | apt: `tailscale 1.94.1-kali` | `tailscaled` active + enabled |
-| `konstruktor` (Mint, хост VirtualBox) | Linux | **100.81.65.42** | `curl -fsSL https://tailscale.com/install.sh \| sh` → `1.106.6` | `tailscaled` active + enabled |
-| `lira-win` (Windows-ВМ windows-lira) | Windows 10 | **100.103.1.43** | `tailscale-setup-latest.exe` (официальный сайт) → `1.106.6` | служба `Tailscale`: Running |
+| Узел | ОС | Tailscale IP | Служба |
+|---|---|---|---|
+| `net` (Kali) | Linux | `<KALI_TS_IP>` | `tailscaled` active + enabled |
+| `konstruktor` (Mint, хост VirtualBox) | Linux | `<MINT_TS_IP>` | `tailscaled` active + enabled |
+| `lira-win` (Windows-ВМ windows-lira) | Windows 10 | `<WIN_TS_IP>` | служба `Tailscale`: Running |
 
-`tailscale status` с Kali:
-```
-100.105.72.95  net          snzproject2@  linux    -
-100.81.65.42   konstruktor  snzproject2@  linux    -
-100.103.1.43   lira-win     snzproject2@  windows  -
-```
+`tailscale status` с Kali показывает все три узла в «зелёном» состоянии.
 
 ## Как ставили (кратко)
 
@@ -39,24 +39,24 @@ SSH к ноутбуку и RDP/пробросы к ВМ. Tailscale даёт по
    `C:\Users\agent\Downloads\`; установка из интерактивной сессии (UAC; из
    неэлевейтед SSH-сессии `Start-Process -Verb RunAs` не показывает запрос).
    Авторизация: `"C:\Program Files\Tailscale\tailscale.exe" up` → URL открыт в
-   Chrome под тем же Google-аккаунтом.
+   Chrome под тем же аккаунтом.
 
 ## Проверки
 
 - Все три узла видят друг друга в `tailscale status`.
-- `ping 100.103.1.43` с Kali — 4 ms.
-- **SSH к ВМ по tailnet:** `100.103.1.43:22` → баннер
+- `ping <WIN_TS_IP>` с Kali — 4 ms.
+- **SSH к ВМ по tailnet:** `<WIN_TS_IP>:22` → баннер
   `SSH-2.0-OpenSSH_for_Windows_9.5` (работает без VBox-проброса портов).
 - `tailscale ip -4` на каждом узле соответствует таблице выше.
 
 ## Что это меняет в эксплуатации
 
 - Рантайм на ноутбуке: `CRM_BASE_URL` можно перевести с DHCP-адреса Kali
-  (`http://192.168.8.88:8090`) на постоянный `http://100.105.72.95:8090`
-  (в `~/.deepseek.env` на Mint). Пока НЕ переключено — ждёт подтверждения (этап 6).
-- SSH к Mint: `ssh -i ~/.ssh/crm_laptop_key konstruktor@100.81.65.42` (вместо DHCP-IP).
-- Доступ к ВМ: `ssh agent@100.103.1.43` (пароль agent) — всегда один и тот же адрес.
-- Доступ к CRM Kali из любой сети: `http://100.105.72.95:8090`.
+  на постоянный `http://<KALI_TS_IP>:8090` (в `~/.deepseek.env` на Mint).
+  Пока НЕ переключено — ждёт подтверждения (этап 6).
+- SSH к Mint: `ssh -i ~/.ssh/crm_laptop_key konstruktor@<MINT_TS_IP>` (вместо DHCP-IP).
+- Доступ к ВМ: `ssh agent@<WIN_TS_IP>` — всегда один и тот же адрес.
+- Доступ к CRM Kali из любой сети: `http://<KALI_TS_IP>:8090`.
 
 ## Осталось (по плану настройки)
 

@@ -14,8 +14,8 @@ LIRA-CAD) с автоматическим ведением учебного пр
 
 | Машина | ОС | Роль | Доступ |
 |---|---|---|---|
-| Kali (192.168.8.93, DHCP) | Kali Linux | «Мозг»: CRM, база знаний, пульт | локально; Tailscale в плане |
-| konstruktor (192.168.8.98) | Linux Mint 22 | «Руки»: ИИ-агент, локальная память, хост ВМ | SSH по ключу (passwordless sudo) |
+| Kali (`<KALI_IP>`, DHCP) | Kali Linux | «Мозг»: CRM, база знаний, пульт | локально; Tailscale |
+| konstruktor (`<HOST_IP>`) | Linux Mint 22 | «Руки»: ИИ-агент, локальная память, хост ВМ | SSH по ключу (passwordless sudo) |
 | windows-lira (ВМ на konstruktor) | Windows 10 Pro 22H2 | ЛИРА, AutoCAD | RDP:3389, SSH:2222 (в починке), VBoxManage |
 | ПК заказчика | Windows | Obsidian (ученик) | в плане (Tailscale + Obsidian Git) |
 
@@ -171,7 +171,7 @@ Tailscale — в плане (стабильные адреса). Gitea — за�
 
 ## 8. Как запустить / проверить
 - CRM: `systemctl --user restart crm-server.service` (или `python3 crm/server/app.py`)
-  → http://127.0.0.1:8090 (owner/owner123, agent/agent123, student1/student123).
+  → http://127.0.0.1:8090 (учётки owner/agent/student1; пароли — из приватных заметок).
 - Health базы знаний: `curl -s http://127.0.0.1:8090/api/health`;
   статистика/health — `GET /api/knowledge/stats` (admin/architect/student).
 - Переиндексация: `cd agent-runtime && python3 indexer.py --reindex`
@@ -182,7 +182,7 @@ Tailscale — в плане (стабильные адреса). Gitea — за�
 - Рантайм агента: `source ~/.deepseek.env && python3 agent-runtime/main.py --once`
   (ключ только в ENV, не в репозитории).
 - Клиент агента: `python3 crm/agent/agent_client.py http://<IP>:8090`.
-- ВМ: профили в кабинете → Настройки; RDP 192.168.8.98:3389 (agent/Agent123456!).
+- ВМ: профили в кабинете → Настройки; RDP `<HOST_IP>:3389` (учётка `agent`).
 
 ## 9. История и контекст проекта
 
@@ -190,8 +190,7 @@ Tailscale — в плане (стабильные адреса). Gitea — за�
   `Vladiusz/second-brain-for-agent-public` (структура «второго мозга»:
   docs/{architecture,bugs,operations,optimization}, config, scripts,
   tests) — использован как скелет.
-- Создан проектный аккаунт `snzproject2-maker` (почта
-  snzproject2@gmail.com) и приватный репозиторий
+- Создан проектный аккаунт `snzproject2-maker` и приватный репозиторий
   `snzproject2-maker/agent-crm` — единственный хаб синхронизации.
 - Решения фиксируются в журнале README.md (17 пунктов на 2026-12-15).
 - 15–17.12.2026: подключён рантайм агента (DeepSeek, профили learning/work,
