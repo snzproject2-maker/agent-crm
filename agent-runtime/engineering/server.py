@@ -157,5 +157,12 @@ def windows_cad_status() -> dict:
     return windows_adapter.probe()
 
 
+@server.tool()
+def lira_calculate(file: str) -> dict:
+    """Запустить расчёт отдельной копии .lir в ВИЗОР и экспортировать перемещения."""
+    from lira_solver import run
+    return run(asset(file, ".lir"))
+
+
 if __name__ == "__main__":
     server.run(transport="stdio")

@@ -48,7 +48,7 @@ CHAT_ATTACH_KINDS = {
     ".json": "text", ".xml": "text", ".yaml": "text", ".yml": "text",
     ".doc": "doc", ".docx": "doc", ".rtf": "doc", ".odt": "doc", ".pdf": "doc",
     ".xlsx": "doc",
-    ".dwg": "cad", ".dxf": "cad", ".ifc": "cad",
+    ".lir": "cad", ".dwg": "cad", ".dxf": "cad", ".ifc": "cad",
     ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image",
     ".webp": "image", ".bmp": "image",
 }
@@ -2169,6 +2169,8 @@ def _extract_file_text(filename: str, kind: str, data: bytes, *,
                     else "DXF: не удалось разобрать (возможно, бинарный DXF)")
         elif ext == ".ifc":
             text, note = "", "IFC: плиты доступны через инженерный MCP в рабочем чате"
+        elif ext == ".lir":
+            text, note = "", "Модель ВИЗОР-САПР. Полный расчёт копии доступен через инструмент рабочего чата при подключённом Windows-адаптере."
         elif ext == ".dwg":
             text = ""
             note = "DWG: чтение через инженерный MCP требует работающего Windows-адаптера; доступная альтернатива — экспорт DXF"

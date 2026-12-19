@@ -418,6 +418,8 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
         attachments = item.get("attachments") or []
         engineering_files = {a["id"]: a for m in [*history, item] for a in m.get("attachments") or []
                              if Path(a["filename"]).suffix.lower() in engineering_client.FORMATS}
+        lira_models = {a["id"]: a for m in [*history, item] for a in m.get("attachments") or []
+                       if mode == "work" and Path(a["filename"]).suffix.lower() == ".lir"}
         documents = {}
         pdf_errors = []
         for msg in [*history, {"attachments": attachments}]:
@@ -475,6 +477,9 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
         if engineering_files:
             user_content += "\nИнженерные вложения для inspect_engineering_file: " + json.dumps(
                 {aid:a["filename"] for aid,a in engineering_files.items()}, ensure_ascii=False)
+        if lira_models:
+            user_content += "\nМодели для расчёта через run_lira_model: " + json.dumps(
+                {aid: a["filename"] for aid, a in lira_models.items()}, ensure_ascii=False)
         if pdf_errors:
             user_content += "\n" + "\n".join(pdf_errors)
         if mode == "learning":
@@ -512,6 +517,8 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                     "(PDF-страница), уточнить, определить расчётом. Если привязка спорна, отметь это. "
                     "Не требуй готовое армирование в качестве исходного данного для его подбора.")
         available_tools = [*tool_schemas, engineering_client.TOOL] if engineering_files else tool_schemas
+        if lira_models:
+            available_tools = [*available_tools, engineering_client.SOLVE_TOOL]
         if documents:
             available_tools = [*available_tools, pdf_memory.PDF_TOOL]
             llm_messages[0]["content"] += (
@@ -567,6 +574,8 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                     if engineering_files and tc["name"] == "inspect_engineering_file":
                         output = engineering_client.inspect(tc.get("arguments") or {}, engineering_files,
                                                             crm.attachment_bytes)
+                    elif lira_models and tc["name"] == "run_lira_model":
+                        output = engineering_client.solve(tc.get("arguments") or {}, lira_models, crm.attachment_bytes)
                     elif documents and tc["name"] == "inspect_pdf":
                         try:
                             args = tc.get("arguments") or {}

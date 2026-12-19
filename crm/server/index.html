@@ -135,7 +135,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
         <div id="chatAttachList" class="sub"></div>
         <button class="btn" onclick="document.getElementById('chatFile').click()" aria-label="Прикрепить файл">＋</button>
             <input id="chatFile" type="file" multiple style="display:none" onchange="chatPickFiles(this)"
-                   accept=".txt,.md,.csv,.tsv,.log,.json,.xml,.yaml,.yml,.doc,.docx,.rtf,.odt,.pdf,.xlsx,.dwg,.dxf,.ifc,.png,.jpg,.jpeg,.gif,.webp,.bmp">
+                   accept=".txt,.md,.csv,.tsv,.log,.json,.xml,.yaml,.yml,.doc,.docx,.rtf,.odt,.pdf,.xlsx,.lir,.dwg,.dxf,.ifc,.png,.jpg,.jpeg,.gif,.webp,.bmp">
         <textarea id="chatInput" rows="2" aria-label="Сообщение агенту" placeholder="Напишите агенту…" onkeydown="if(event.key==='Enter' &amp;&amp; !event.shiftKey &amp;&amp; !event.isComposing){event.preventDefault();sendChat()}"></textarea>
         <button class="btn primary" aria-label="Отправить сообщение" onclick="sendChat()">↑</button>
       </div>

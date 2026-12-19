@@ -42,3 +42,23 @@ def inspect(args, attachments, download):
             return {"ok":True,"filename":a["filename"],"result":result}
     except Exception as exc:
         return {"ok":False,"error":f"Инженерное вложение недоступно: {exc}"}
+
+
+SOLVE_TOOL = {"type": "function", "function": {
+    "name": "run_lira_model",
+    "description": "По просьбе пользователя выполнить полный расчёт копии вложения .lir в ВИЗОР и получить экстремумы перемещений по загружениям.",
+    "parameters": {"type": "object", "properties": {"attachment_id": {"type": "integer"}},
+                   "required": ["attachment_id"]}}}
+
+
+def solve(args, models, download):
+    try:
+        model = models[int(args["attachment_id"])]
+        if Path(model["filename"]).suffix.lower() != ".lir":
+            raise ValueError("Ожидается модель .lir")
+        with tempfile.TemporaryDirectory(prefix="crm-lira-") as root:
+            (Path(root) / "attachment.lir").write_bytes(download(model["id"])[0])
+            result = asyncio.run(asyncio.wait_for(invoke(root, "lira_calculate", {"file": "attachment.lir"}), 315))
+        return {"ok": True, "filename": model["filename"], "result": result}
+    except Exception as exc:
+        return {"ok": False, "error": f"Расчёт ВИЗОР не подтверждён: {exc}"}
