@@ -417,7 +417,7 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
             history = history[:-1]
         attachments = item.get("attachments") or []
         engineering_files = {a["id"]: a for m in [*history, item] for a in m.get("attachments") or []
-                             if mode == "work" and Path(a["filename"]).suffix.lower() in engineering_client.FORMATS}
+                             if Path(a["filename"]).suffix.lower() in engineering_client.FORMATS}
         documents = {}
         pdf_errors = []
         for msg in [*history, {"attachments": attachments}]:

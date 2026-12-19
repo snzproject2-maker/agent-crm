@@ -57,7 +57,8 @@ def sapfir_ifc_slabs(file: str, offset: int = 0, count: int = 20, guid: str = ""
     import ifcopenshell.geom as geom
     from ifcopenshell.util.element import get_container, get_materials
     page(offset, count)
-    model = ifcopenshell.open(str(asset(file, ".ifc")))
+    source = asset(file, ".ifc")
+    model = ifcopenshell.open(str(source))
     slabs = [model.by_guid(guid)] if guid else model.by_type("IfcSlab")
     rows = []
     for e in slabs[offset:offset+count]:
@@ -67,6 +68,13 @@ def sapfir_ifc_slabs(file: str, offset: int = 0, count: int = 20, guid: str = ""
         row = dict(guid=e.GlobalId, name=e.Name, storey=storey.Name if storey else None,
                    materials=[m.Name for m in get_materials(e)])
         if guid:
+            # IFC describes connections. Bearing conditions need explicit analytical evidence.
+            row["connections"] = [
+                {"relation":rel.is_a(), "element":other.GlobalId, "class":other.is_a()}
+                for attr, end in (("ConnectedTo","RelatedElement"), ("ConnectedFrom","RelatingElement"))
+                for rel in getattr(e, attr, ())
+                if (other := getattr(rel, end, None)) is not None
+            ][:100]
             settings = geom.settings()
             settings.set("use-world-coords", True)
             shape = geom.create_shape(settings, e)
@@ -77,7 +85,7 @@ def sapfir_ifc_slabs(file: str, offset: int = 0, count: int = 20, guid: str = ""
             if len(vertices)<=1500 and len(faces)<=3000:
                 row.update(vertices_xyz=list(vertices), triangle_indices=list(faces))
         rows.append(row)
-    return dict(file=file, schema=model.schema, rows=rows,
+    return dict(file=file, sha256=hashlib.sha256(source.read_bytes()).hexdigest(), schema=model.schema, rows=rows,
                 next_offset=offset+count if offset+count<len(slabs) else None)
 
 
@@ -88,7 +96,7 @@ def lira_result_table(file: str, offset: int = 0, count: int = 20,
     page(offset, count)
     source = asset(file, ".csv").read_bytes()
     try:
-        text = source.decode("utf-8-sig")
+        text = source.decode("utf-16" if source.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
     except UnicodeDecodeError:
         text = source.decode("cp1251")
     dialect = csv.Sniffer().sniff(text[:4096], delimiters=";,\t")
@@ -114,8 +122,8 @@ def autocad_dwg(file: str, offset: int = 0, count: int = 20) -> dict:
 
 
 @server.tool()
-def windows_cad_status() -> list:
-    """Проверить регистрацию COM ЛИРА и AutoCAD через доверенный SSH в ВМ."""
+def windows_cad_status() -> dict:
+    """Проверить регистрацию COM ЛИРА и AutoCAD в интерактивном сеансе Windows."""
     import windows_adapter
     return windows_adapter.probe()
 

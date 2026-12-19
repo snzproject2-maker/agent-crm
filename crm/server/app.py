@@ -2171,7 +2171,7 @@ def _extract_file_text(filename: str, kind: str, data: bytes, *,
             text, note = "", "IFC: плиты доступны через инженерный MCP в рабочем чате"
         elif ext == ".dwg":
             text = ""
-            note = "DWG: бинарный формат AutoCAD; для анализа конвертируйте в DXF"
+            note = "DWG: чтение через инженерный MCP требует работающего Windows-адаптера; доступная альтернатива — экспорт DXF"
         else:
             text = _decode_text_bytes(data)
             note = f"Текст: {len(text)} симв." if text else "Текст не распознан"

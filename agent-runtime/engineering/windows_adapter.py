@@ -1,59 +1,41 @@
-"""Fixed read operations over the project's Windows OpenSSH connection."""
-import base64
+"""Two fixed Windows operations via the private VirtualBox exchange subdirectory."""
 import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
-import tempfile
+import time
+import uuid
 
 
-def powershell(body):
-    script = "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);" + body
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+def request(operation, path=None, **params):
+    root = Path(os.environ.get("ENGINEERING_EXCHANGE", str(Path.home() / "Обмен"))) / "crm-engineering"
+    if not root.is_dir():
+        raise RuntimeError("Сначала запустите Windows worker.ps1 в папке обмена")
+    folder = root / ("job-" + uuid.uuid4().hex)
+    folder.mkdir(mode=0o700)
     try:
-        result = subprocess.run(["ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-                                 "-oConnectTimeout=4", "-p", "2222", "agent@127.0.0.1",
-                                 "powershell.exe", "-NoProfile", "-NonInteractive",
-                                 "-EncodedCommand", encoded], timeout=30, capture_output=True)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("Windows не ответила за 30 секунд") from exc
-    if result.returncode:
-        err = result.stderr.decode(errors="replace")
-        if "Host key verification failed" in err:
-            raise RuntimeError("Требуется проверенный ключ хоста Windows SSH")
-        if "Permission denied" in err:
-            raise RuntimeError("Windows SSH требует настроенный ключ пользователя agent")
-        raise RuntimeError("Операция Windows не выполнена. Проверьте SSH, Guest Additions и регистрацию COM.")
-    return json.loads(result.stdout.decode("utf-8-sig"))
+        if path is not None:
+            shutil.copyfile(path, folder / "input.dwg")
+        pending = folder / "request.pending"
+        pending.write_text(json.dumps(dict(operation=operation, **params)), encoding="utf-8")
+        pending.rename(folder/"request.json")
+        deadline = time.monotonic() + 28
+        while time.monotonic() < deadline:
+            response = folder/"response.json"
+            if response.exists():
+                result = json.loads(response.read_text(encoding="utf-8-sig"))
+                if not result["ok"]:
+                    raise RuntimeError(result["error"])
+                return result["result"]
+            time.sleep(.2)
+        raise TimeoutError("Windows worker не ответил за 28 секунд")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def probe():
-    return powershell("""
-    $out=@();foreach($id in 'LiraFem.Application','AutoCAD.Application','ObjectDBX.AxDbDocument.25'){
-        $out+=@{progid=$id;registered=($null -ne [type]::GetTypeFromProgID($id))}
-    };ConvertTo-Json -InputObject $out -Compress
-    """)
+    return request("status")
 
 
 def read_dwg(path, offset, count):
-    share = Path(os.environ.get("ENGINEERING_EXCHANGE", Path.home()/"Обмен"))
-    with tempfile.TemporaryDirectory(prefix="crm-dwg-", dir=share) as folder:
-        shutil.copyfile(path, Path(folder)/"input.dwg")
-        # Only generated basename and validated integers enter the fixed command.
-        unc = r"\\VBOXSVR\exchange" + "\\" + Path(folder).name + r"\input.dwg"
-        body = """
-        $db=New-Object -ComObject ObjectDBX.AxDbDocument.25
-        try {
-          $db.Open('FILEPATH')
-          $model=$db.ModelSpace;$rows=@()
-          for($i=OFFSET;$i -lt [Math]::Min($model.Count,(OFFSET+LIMIT));$i++){
-            $e=$model.Item($i)
-            $r=@{handle=$e.Handle;layer=$e.Layer;type=$e.ObjectName}
-            if($e.ObjectName -eq 'AcDbLine'){$r.start=$e.StartPoint;$r.end=$e.EndPoint}
-            $rows+=$r
-          }
-          @{total=$model.Count;rows=$rows;offset=OFFSET;units='drawing units; check INSUNITS'} | ConvertTo-Json -Depth 6 -Compress
-        } finally {[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($db)}
-        """
-        return powershell(body.replace("FILEPATH", unc).replace("OFFSET", str(offset)).replace("LIMIT", str(count)))
+    return request("dwg", path, offset=offset, count=count)
