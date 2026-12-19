@@ -258,12 +258,13 @@ def build_learning_messages(
     *,
     index_db_path: str | Path | None = None,
     user_images: list[dict] | None = None,
+    knowledge_query: str | None = None,
     vision_available: bool = False,
 ) -> list[dict]:
     """messages для LLM: system + последние сообщения + текущее сообщение."""
     system = (SYSTEM_LEARNING + "\n\nКонтекст базы:\n"
               + knowledge_summary(knowledge_root))
-    frags = knowledge_fragments(user_content, knowledge_root, k=4,
+    frags = knowledge_fragments((user_content if knowledge_query is None else knowledge_query)[:2000], knowledge_root, k=4,
                                 index_db_path=index_db_path)
     if frags:
         system += "\n\nРелевантные фрагменты knowledge/:\n" + frags
@@ -346,12 +347,13 @@ def build_work_messages(
     *,
     index_db_path: str | Path | None = None,
     user_images: list[dict] | None = None,
+    knowledge_query: str | None = None,
     vision_available: bool = False,
 ) -> list[dict]:
     """messages для профиля work: system (границы + база + релевантные фрагменты +
     контекст задач) + история + текущее сообщение."""
     system = SYSTEM_WORK + "\n\nКонтекст базы знаний:\n" + knowledge_summary(knowledge_root)
-    frags = knowledge_fragments(user_content, knowledge_root, k=4,
+    frags = knowledge_fragments((user_content if knowledge_query is None else knowledge_query)[:2000], knowledge_root, k=4,
                                 index_db_path=index_db_path)
     if frags:
         system += "\n\nРелевантные фрагменты knowledge/:\n" + frags

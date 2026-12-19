@@ -467,14 +467,14 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
         idx_db = (cfg.get("index") or {}).get("db_path")
         for aid, doc in documents.items():
             user_content += (f"\nPDF {doc.filename}, attachment_id={aid}, страниц: {len(doc.pages)}\n"
-                             + doc.overview(11000 // len(documents)))
+                             + doc.overview(20000 // len(documents)))
         if pdf_errors:
             user_content += "\n" + "\n".join(pdf_errors)
         if mode == "learning":
             messages = context_builder.build_learning_messages(
                 user_content, history, cfg["knowledge"]["root"],
                 index_db_path=idx_db, user_images=user_images,
-                vision_available=vision_ok)
+                knowledge_query=item.get("content") or "", vision_available=vision_ok)
         else:
             try:
                 task_rows = crm.tasks()
@@ -483,7 +483,7 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
             messages = context_builder.build_work_messages(
                 user_content, history, cfg["knowledge"]["root"], tasks=task_rows,
                 index_db_path=idx_db, user_images=user_images,
-                vision_available=vision_ok)
+                knowledge_query=item.get("content") or "", vision_available=vision_ok)
         llm_messages: list[dict] = list(messages)
 
         available_tools = tool_schemas
@@ -493,6 +493,9 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                 "\nPDF хранится постранично. Карта листов — ориентир. Перед выводами используй "
                 "inspect_pdf для нужных страниц; для геометрии запроси изображение плана или разреза. "
                 "Цитируй номер PDF-страницы, различай надпись, изображение, допущение и результат расчёта. "
+                "Сначала сверь перечень объектов и конструктивные решения в пояснительной записке с планами каждого здания. "
+                "Для каждого элемента приводи проверяемое значение или короткую цитату со страницей. Перед заявлением об отсутствии данных проверь также текст остальных страниц. "
+                "Раздели заданное, требующее уточнения и искомое. Если просят подобрать армирование или выпустить КЖ, готовые схемы и чертежи — результат работы; не требуй их как исходные данные. "
                 "Указывай недостающие исходные данные поэлементно. Не выдавай описание проекта за расчёт.")
         total_in = total_out = 0
         total_cost = 0.0
@@ -500,8 +503,11 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
         draft_cards: list[dict] = []
         final_text = ""
         try:
-            for _step in range(6):
-                res = llm.chat(llm_messages, tools=available_tools, model=model,
+            read_images = 0
+            force_summary = False
+            for _step in range(7):
+                finishing = bool(documents) and (force_summary or _step == 5)
+                res = llm.chat(llm_messages, tools=None if finishing else available_tools, model=model,
                                provider=route.get("provider"),
                                base_url=route.get("base_url"),
                                env_key=route.get("env_key"))
@@ -512,12 +518,11 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                     final_text = res.content
                 if not res.tool_calls:
                     break
-                if tool_count + len(res.tool_calls) > int(limits["max_tool_calls_per_task"]):
+                if not documents and tool_count + len(res.tool_calls) > int(limits["max_tool_calls_per_task"]):
                     final_text = "⚠️ Достигнут лимит вызовов инструментов."
                     audit.log_agent_event(cfg["crm"]["db_path"], "tool_limit", session_id=sid,
                                           payload={"limit": limits["max_tool_calls_per_task"]})
                     break
-                tool_count += len(res.tool_calls)
                 llm_messages.append({
                     "role": "assistant", "content": res.content or "",
                     "tool_calls": [{"id": tc["id"], "type": "function",
@@ -528,15 +533,22 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                 asked = False
                 page_images = []
                 for tc in res.tool_calls:
+                    if tool_count >= int(limits["max_tool_calls_per_task"]):
+                        llm_messages.append({"role":"tool", "tool_call_id":tc["id"],
+                                             "content":"Лимит чтений. Ответь по уже полученным страницам."})
+                        force_summary = True
+                        continue
+                    tool_count += 1
                     if documents and tc["name"] == "inspect_pdf":
                         try:
                             args = tc.get("arguments") or {}
                             doc = documents[int(args["attachment_id"])]
                             if args.get("page"):
                                 output, image = doc.read(int(args["page"]), int(args.get("offset", 0)),
-                                                         bool(args.get("image")) and vision_ok)
+                                                         bool(args.get("image")) and vision_ok and read_images < 4)
                                 if image:
                                     page_images.append(image)
+                                    read_images += 1
                                 output["image_attached"] = bool(image)
                             else:
                                 output = {"matches": doc.search(str(args.get("query", "")))}
@@ -556,6 +568,9 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                 if asked:
                     break
                 if total_in + total_out > int(limits["max_tokens_per_task"]):
+                    if documents:
+                        force_summary = True
+                        continue
                     final_text = "⚠️ Достигнут лимит токенов на задачу."
                     audit.log_agent_event(cfg["crm"]["db_path"], "token_limit", session_id=sid,
                                           payload={"limit": limits["max_tokens_per_task"]})
@@ -569,7 +584,7 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
         esc_reason = None
         if not final_text.startswith("⚠️"):
             esc_reason = detect_escalation(item["content"], final_text, tool_count, max_chain)
-        if esc_reason:
+        if esc_reason and not (documents and esc_reason == "long_tool_chain" and final_text):
             esc_model = get_escalation_model(cfg)
             esc_route = model_route(esc_model)
             try:

@@ -46,6 +46,9 @@ class Document:
         return cls(folder, attachment['filename'], json.loads(index.read_text(encoding='utf-8')))
 
     def overview(self, budget):
+        complete = '\n'.join(f'PDF стр. {i}: {p}' for i, p in enumerate(self.pages, 1))
+        if len(complete) <= budget:
+            return complete
         width = max(0, min(1400, budget // len(self.pages) - 24))
         lines = []
         for number, page in enumerate(self.pages, 1):
