@@ -6,3 +6,6 @@ sqlite-vec>=0.1.6
 pystemmer>=2.2
 # SDK провайдеров не требуются: HTTP-клиент LLM реализован на requests
 # (при желании можно добавить openai/anthropic — llm_client их не использует)
+mcp>=1.12,<2
+ezdxf>=1.3,<2
+ifcopenshell>=0.8,<0.9

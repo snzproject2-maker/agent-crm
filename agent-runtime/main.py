@@ -26,6 +26,7 @@ import yaml
 
 import audit
 import context_builder
+import engineering_client
 import pdf_memory
 import structural_register
 import tools
@@ -415,6 +416,8 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
         if history and item.get("message_id") and history[-1].get("id") == item["message_id"]:
             history = history[:-1]
         attachments = item.get("attachments") or []
+        engineering_files = {a["id"]: a for m in [*history, item] for a in m.get("attachments") or []
+                             if mode == "work" and Path(a["filename"]).suffix.lower() in engineering_client.FORMATS}
         documents = {}
         pdf_errors = []
         for msg in [*history, {"attachments": attachments}]:
@@ -469,6 +472,9 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
         for aid, doc in documents.items():
             user_content += (f"\nPDF {doc.filename}, attachment_id={aid}, страниц: {len(doc.pages)}\n"
                              + doc.overview(20000 // len(documents)))
+        if engineering_files:
+            user_content += "\nИнженерные вложения для inspect_engineering_file: " + json.dumps(
+                {aid:a["filename"] for aid,a in engineering_files.items()}, ensure_ascii=False)
         if pdf_errors:
             user_content += "\n" + "\n".join(pdf_errors)
         if mode == "learning":
@@ -505,9 +511,9 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                     "Составь по каждому зданию отдельные строки: элемент, параметр, значение, источник "
                     "(PDF-страница), уточнить, определить расчётом. Если привязка спорна, отметь это. "
                     "Не требуй готовое армирование в качестве исходного данного для его подбора.")
-        available_tools = tool_schemas
+        available_tools = [*tool_schemas, engineering_client.TOOL] if engineering_files else tool_schemas
         if documents:
-            available_tools = [*tool_schemas, pdf_memory.PDF_TOOL]
+            available_tools = [*available_tools, pdf_memory.PDF_TOOL]
             llm_messages[0]["content"] += (
                 "\nPDF хранится постранично. Карта листов — ориентир. Перед выводами используй "
                 "inspect_pdf для нужных страниц; для геометрии запроси изображение плана или разреза. "
@@ -558,7 +564,10 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                         force_summary = True
                         continue
                     tool_count += 1
-                    if documents and tc["name"] == "inspect_pdf":
+                    if engineering_files and tc["name"] == "inspect_engineering_file":
+                        output = engineering_client.inspect(tc.get("arguments") or {}, engineering_files,
+                                                            crm.attachment_bytes)
+                    elif documents and tc["name"] == "inspect_pdf":
                         try:
                             args = tc.get("arguments") or {}
                             doc = documents[int(args["attachment_id"])]
