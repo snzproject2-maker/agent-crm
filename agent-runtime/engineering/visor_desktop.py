@@ -1,6 +1,5 @@
 """Dedicated 1920x1040 VirtualBox display, Russian VISOR 2024 R2.3."""
 import io
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -24,6 +23,11 @@ class Desktop:
         size = self.window.get_geometry()
         if (size.width, size.height) != (1920, 1040):
             raise RuntimeError("Ожидается рабочий стол ВМ 1920×1040")
+
+    def activate(self):
+        subprocess.run(["wmctrl", "-ia", hex(self.window.id)], check=True)
+        time.sleep(.25)
+        self.focus()
 
     def focus(self):
         active = self.root.get_full_property(self.display.intern_atom("_NET_ACTIVE_WINDOW"), X.AnyPropertyType)
@@ -96,6 +100,7 @@ def calculate(folder):
     if not re.fullmatch(r"[2-9]{10}", model):
         raise ValueError("Некорректный идентификатор модели")
     ui = Desktop()
+    ui.activate()
     ui.expect(TITLE, r"ЛИРА.САПР.*2024 R2.3", timeout=1)
     ui.click(58, 6)
     ui.expect((418, 149, 478, 164), "Открыть")
@@ -123,13 +128,25 @@ def calculate(folder):
     ui.expect((1, 0, 330, 12), model + ".*Перемещ", timeout=25)
     ui.click(82, 23)
     ui.expect((340, 125, 722, 380), "Имя файла", lines=True)
+    ui.click(531, 361)
     ui.path(share + r"\displacements.xlsx")
     output = folder / "displacements.xlsx"
     for _ in range(100):
         if output.is_file() and output.stat().st_size:
-            return
+            break
         time.sleep(.2)
-    raise RuntimeError("ВИЗОР не создал XLSX для этого задания")
+    else:
+        raise RuntimeError("ВИЗОР не создал XLSX для этого задания")
+    # The guest offers to open the spreadsheet when there is no associated application.
+    time.sleep(.8)
+    if "открыть" in ui.read((424, 149, 611, 179), lines=True).lower():
+        ui.key("Escape")
+        time.sleep(.3)
+    ui.expect((1, 0, 330, 12), model + ".*Перемещ")
+    ui.click(1036, 6)
+    ui.expect((0, 78, 70, 95), "Таблиц")
+    ui.click(259, 383)
+    ui.expect(TITLE, model)
 
 
 if __name__ == "__main__":

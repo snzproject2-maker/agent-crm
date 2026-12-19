@@ -1,4 +1,4 @@
-"""Read-only engineering MCP. Its root is selected by the caller, never by the model."""
+"""Engineering MCP. Its root is selected by the caller, never by the model."""
 import csv
 import hashlib
 import os
