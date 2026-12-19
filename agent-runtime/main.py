@@ -27,6 +27,7 @@ import yaml
 import audit
 import context_builder
 import pdf_memory
+import structural_register
 import tools
 from llm_client import LLMClient, LLMError
 
@@ -486,6 +487,24 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                 knowledge_query=item.get("content") or "", vision_available=vision_ok)
         llm_messages: list[dict] = list(messages)
 
+        schedule = ""
+        if mode == "work" and documents and structural_register.requested(item.get("content")):
+            schedule = structural_register.register(documents)
+            if schedule and structural_register.standalone_request(item.get("content")):
+                # Публикуем проверяемые текстовые выписки. Свободный пересказ
+                # способен приписать общепроектное решение отдельному зданию.
+                crm.agent_reply(sid, schedule, [])
+                audit.log_agent_event(cfg["crm"]["db_path"], "structural_register",
+                                      session_id=sid, payload={"documents": len(documents)})
+                continue
+            if schedule:
+                llm_messages.append({"role": "user", "content":
+                    "Автоматические выписки для проверки по документу:\n" + schedule})
+                llm_messages[0]["content"] += (
+                    "\nСистема отдельно приложит дословные выписки к ответу. "
+                    "Составь по каждому зданию отдельные строки: элемент, параметр, значение, источник "
+                    "(PDF-страница), уточнить, определить расчётом. Если привязка спорна, отметь это. "
+                    "Не требуй готовое армирование в качестве исходного данного для его подбора.")
         available_tools = tool_schemas
         if documents:
             available_tools = [*tool_schemas, pdf_memory.PDF_TOOL]
@@ -608,6 +627,8 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                 audit.log_agent_event(cfg["crm"]["db_path"], "escalation_failed",
                                       session_id=sid,
                                       payload={"reason": esc_reason, "error": str(e)})
+        if schedule:
+            final_text = schedule + "\n\nРазбор по объектам\n" + final_text
         crm.agent_reply(sid, final_text, draft_cards)
         state.add_usage(total_in, total_out, total_cost)
         audit.log_agent_event(cfg["crm"]["db_path"], "chat_reply", session_id=sid,
