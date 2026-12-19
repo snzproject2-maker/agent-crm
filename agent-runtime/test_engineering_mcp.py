@@ -43,6 +43,25 @@ class EngineeringTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 call('autocad_dxf', file='../demo.dxf')
 
+    def test_visor_native_xlsx_extrema_after_filter(self):
+        from zipfile import ZipFile
+        with tempfile.TemporaryDirectory() as folder:
+            data = [["ЗАГР","УЗЕЛ","Z, мм"], ["1 - ЗАГРУЖЕНИЕ 1"],
+                    ["\ufeff1","8","-.50"], ["1","9","-1.20"], ["2","8","-4"]]
+            xml_rows = []
+            for n, row in enumerate(data, 1):
+                cells = [f'<c r="{chr(65+i)}{n}" t="inlineStr"><is><t>{v}</t></is></c>'
+                         for i, v in enumerate(row)]
+                xml_rows.append("<row>" + "".join(cells) + "</row>")
+            with ZipFile(Path(folder)/"out.xlsx", "w") as book:
+                book.writestr("worksheets/sheet1.xml", '<worksheet xmlns="urn:test"><sheetData>'
+                              + "".join(xml_rows) + '</sheetData></worksheet>')
+            result = asyncio.run(invoke(folder, "lira_result_table", {
+                "file":"out.xlsx","filters":{"ЗАГР":"1"},"count":1,"extrema_column":"Z, мм"}))
+            self.assertEqual(result["extrema"]["minimum_row"], ["1","9","-1.20"])
+            self.assertEqual(result["extrema"]["matched_rows"], 2)
+            self.assertEqual(result["next_offset"], 1)
+
     def test_foreign_attachment(self):
         result = inspect({'attachment_id':42}, {}, lambda _: self.fail('download called'))
         self.assertFalse(result['ok'])

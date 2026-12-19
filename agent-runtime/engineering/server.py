@@ -91,26 +91,55 @@ def sapfir_ifc_slabs(file: str, offset: int = 0, count: int = 20, guid: str = ""
 
 @server.tool()
 def lira_result_table(file: str, offset: int = 0, count: int = 20,
-                      filters: dict[str, str] | None = None) -> dict:
-    """Читать CSV-экспорт расчётной программы. Сохраняет заголовки, единицы и строки как в источнике."""
+                      filters: dict[str, str] | None = None, extrema_column: str = "") -> dict:
+    """Читать CSV или XLSX ВИЗОР. extrema_column — минимум и максимум среди всех строк после фильтра. Сохраняет заголовки, единицы и строки как в источнике."""
     page(offset, count)
-    source = asset(file, ".csv").read_bytes()
-    try:
-        text = source.decode("utf-16" if source.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
-    except UnicodeDecodeError:
-        text = source.decode("cp1251")
-    dialect = csv.Sniffer().sniff(text[:4096], delimiters=";,\t")
-    reader = csv.reader(io.StringIO(text), dialect)
+    suffix = Path(file).suffix.lower()
+    if suffix not in (".csv", ".xlsx"):
+        raise ValueError("Ожидается CSV или XLSX ВИЗОР")
+    source = asset(file, suffix).read_bytes()
+    if suffix == ".xlsx":
+        from visor_table import rows as visor_rows
+        reader = visor_rows(source)
+    else:
+        try:
+            text = source.decode("utf-16" if source.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
+        except UnicodeDecodeError:
+            text = source.decode("cp1251")
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=";,\t")
+        reader = csv.reader(io.StringIO(text), dialect)
     headers = next(reader)
     fields = filters or {}
     if any(headers.count(key) != 1 for key in fields):
         raise ValueError("Укажите точные и однозначные имена столбцов из columns")
     indices = [(headers.index(key), value) for key,value in fields.items()]
     matched = (row for row in reader if all(i < len(row) and row[i] == v for i,v in indices))
-    rows = list(islice(matched, offset, offset+count+1))
+    extrema = {}
+    if extrema_column:
+        from decimal import Decimal
+        if headers.count(extrema_column) != 1:
+            raise ValueError("Выберите один числовой столбец из columns")
+        i = headers.index(extrema_column)
+        low = high = None
+        rows = []
+        n = 0
+        for row in matched:
+            value = Decimal(row[i].replace(",", "."))
+            if not value.is_finite():
+                raise ValueError("Неконечное значение в таблице")
+            if low is None or value < low:
+                low, extrema["minimum_row"] = value, row
+            if high is None or value > high:
+                high, extrema["maximum_row"] = value, row
+            if offset <= n <= offset+count:
+                rows.append(row)
+            n += 1
+        extrema.update(column=extrema_column, matched_rows=n)
+    else:
+        rows = list(islice(matched, offset, offset+count+1))
     return dict(file=file, sha256=hashlib.sha256(source).hexdigest(), columns=headers,
                 rows=rows[:count], next_offset=offset+count if len(rows)>count else None,
-                source="CSV export; model revision, units and load case require source evidence")
+                extrema=extrema, source=f"{suffix[1:]} export; units and load case as supplied")
 
 
 @server.tool()
