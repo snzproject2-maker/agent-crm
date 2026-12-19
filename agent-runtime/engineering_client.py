@@ -8,7 +8,7 @@ from pathlib import Path
 SERVER = Path(__file__).with_name("engineering") / "server.py"
 FORMATS = {".dwg":"autocad_dwg", ".dxf":"autocad_dxf", ".ifc":"sapfir_ifc_slabs", ".csv":"lira_result_table", ".xlsx":"lira_result_table"}
 TOOL = {"type":"function", "function":{"name":"inspect_engineering_file",
-    "description":"Через MCP прочитать геометрию DWG/DXF, плиты IFC или таблицу результатов CSV/XLSX ВИЗОР по ID вложения этой беседы.",
+    "description":"Через MCP прочитать геометрию DWG/DXF, плиты IFC или таблицу результатов CSV/XLSX ВИЗОР по ID вложения этой беседы. Для таблицы сначала запроси count=1 без фильтров и extrema_column: вернутся точные columns. Скопируй названия из columns для повторного вызова.",
     "parameters":{"type":"object","properties":{
         "attachment_id":{"type":"integer"}, "offset":{"type":"integer"}, "count":{"type":"integer"},
         "layer":{"type":"string"}, "guid":{"type":"string"}, "extrema_column":{"type":"string"}, "filters":{"type":"object","additionalProperties":{"type":"string"}}},

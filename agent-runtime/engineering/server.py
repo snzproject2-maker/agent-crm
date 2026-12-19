@@ -111,14 +111,14 @@ def lira_result_table(file: str, offset: int = 0, count: int = 20,
     headers = next(reader)
     fields = filters or {}
     if any(headers.count(key) != 1 for key in fields):
-        raise ValueError("Укажите точные и однозначные имена столбцов из columns")
+        raise ValueError("Неизвестный фильтр. Доступные столбцы: " + repr(headers))
     indices = [(headers.index(key), value) for key,value in fields.items()]
     matched = (row for row in reader if all(i < len(row) and row[i] == v for i,v in indices))
     extrema = {}
     if extrema_column:
         from decimal import Decimal
         if headers.count(extrema_column) != 1:
-            raise ValueError("Выберите один числовой столбец из columns")
+            raise ValueError("Неизвестный столбец экстремума. Повтори вызов с точным названием из " + repr(headers))
         i = headers.index(extrema_column)
         low = high = None
         rows = []
