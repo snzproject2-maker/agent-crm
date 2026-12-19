@@ -15,6 +15,7 @@ import base64
 import json
 import os
 import sqlite3
+import subprocess
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -25,6 +26,7 @@ import yaml
 
 import audit
 import context_builder
+import pdf_memory
 import tools
 from llm_client import LLMClient, LLMError
 
@@ -412,6 +414,26 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
         if history and item.get("message_id") and history[-1].get("id") == item["message_id"]:
             history = history[:-1]
         attachments = item.get("attachments") or []
+        documents = {}
+        pdf_errors = []
+        for msg in [*history, {"attachments": attachments}]:
+            for att in msg.get("attachments") or []:
+                if not str(att.get("filename", "")).lower().endswith(".pdf"):
+                    continue
+                aid = att.get("id")
+                if aid in documents or not aid:
+                    continue
+                try:
+                    documents[aid] = pdf_memory.Document.load(
+                        state.dir, crm.base, sid, att, crm.attachment_bytes)
+                except (OSError, ValueError, subprocess.SubprocessError, requests.RequestException) as exc:
+                    pdf_errors.append(f"{att['filename']}: постраничное чтение недоступно ({type(exc).__name__})")
+        # Индексированный файл вводим один раз как карту страниц; старый
+        # механизм извлечения остаётся резервом при ошибке конвертации.
+        def remaining(items):
+            return [a for a in items if a.get("id") not in documents]
+        attachments = remaining(attachments)
+        history = [dict(m, attachments=remaining(m.get("attachments") or [])) for m in history]
         user_images: list[dict] = []
         vision_ids: set[int] = set()
         if vision_ok and attachments:
@@ -443,6 +465,11 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
             item.get("content") or "", attachments,
             vision_available=vision_ok, vision_included_ids=vision_ids)
         idx_db = (cfg.get("index") or {}).get("db_path")
+        for aid, doc in documents.items():
+            user_content += (f"\nPDF {doc.filename}, attachment_id={aid}, страниц: {len(doc.pages)}\n"
+                             + doc.overview(11000 // len(documents)))
+        if pdf_errors:
+            user_content += "\n" + "\n".join(pdf_errors)
         if mode == "learning":
             messages = context_builder.build_learning_messages(
                 user_content, history, cfg["knowledge"]["root"],
@@ -459,6 +486,14 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                 vision_available=vision_ok)
         llm_messages: list[dict] = list(messages)
 
+        available_tools = tool_schemas
+        if documents:
+            available_tools = [*tool_schemas, pdf_memory.PDF_TOOL]
+            llm_messages[0]["content"] += (
+                "\nPDF хранится постранично. Карта листов — ориентир. Перед выводами используй "
+                "inspect_pdf для нужных страниц; для геометрии запроси изображение плана или разреза. "
+                "Цитируй номер PDF-страницы, различай надпись, изображение, допущение и результат расчёта. "
+                "Указывай недостающие исходные данные поэлементно. Не выдавай описание проекта за расчёт.")
         total_in = total_out = 0
         total_cost = 0.0
         tool_count = 0
@@ -466,7 +501,7 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
         final_text = ""
         try:
             for _step in range(6):
-                res = llm.chat(llm_messages, tools=tool_schemas, model=model,
+                res = llm.chat(llm_messages, tools=available_tools, model=model,
                                provider=route.get("provider"),
                                base_url=route.get("base_url"),
                                env_key=route.get("env_key"))
@@ -491,8 +526,24 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                                                                          ensure_ascii=False)}}
                                    for tc in res.tool_calls]})
                 asked = False
+                page_images = []
                 for tc in res.tool_calls:
-                    output = executor(tc, draft_cards, sid)
+                    if documents and tc["name"] == "inspect_pdf":
+                        try:
+                            args = tc.get("arguments") or {}
+                            doc = documents[int(args["attachment_id"])]
+                            if args.get("page"):
+                                output, image = doc.read(int(args["page"]), int(args.get("offset", 0)),
+                                                         bool(args.get("image")) and vision_ok)
+                                if image:
+                                    page_images.append(image)
+                                output["image_attached"] = bool(image)
+                            else:
+                                output = {"matches": doc.search(str(args.get("query", "")))}
+                        except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                            output = {"ok": False, "error": f"Не удалось прочитать страницу: {type(exc).__name__}"}
+                    else:
+                        output = executor(tc, draft_cards, sid)
                     print(f"[runtime] tool {tc['name']} -> "
                           f"{'ok' if output.get('ok', True) else output.get('error', 'fail')}")
                     llm_messages.append({"role": "tool", "tool_call_id": tc["id"],
@@ -500,6 +551,8 @@ def _handle_mode(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
                     if tc["name"] == "ask_clarification":
                         final_text = output.get("question") or final_text
                         asked = True
+                for image in page_images:
+                    llm_messages.append(context_builder._user_message(image["filename"], [image]))
                 if asked:
                     break
                 if total_in + total_out > int(limits["max_tokens_per_task"]):
