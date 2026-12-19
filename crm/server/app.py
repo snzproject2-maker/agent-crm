@@ -2299,6 +2299,20 @@ def api_chat_session():
     return jsonify({"session": row}), 201
 
 
+@app.get("/api/chat/sessions")
+def api_chat_sessions():
+    u, err, code = require_role("admin", "architect", "student")
+    if err:
+        return err, code
+    rows = q("""SELECT s.id, s.started_at,
+                       (SELECT substr(m.content, 1, 64) FROM chat_messages m
+                        WHERE m.session_id=s.id AND m.role='user' AND m.content!=''
+                        ORDER BY m.id LIMIT 1) AS title
+                FROM chat_sessions s WHERE s.user_id=? AND s.status='open'
+                ORDER BY s.id DESC""", (u["id"],))
+    return jsonify({"sessions": rows})
+
+
 @app.route("/api/chat/history/<int:sid>")
 def api_chat_history(sid):
     u, err, code = require_role("admin", "architect", "student")

@@ -61,6 +61,23 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
 .modal{position:fixed;inset:0;background:rgba(15,23,42,.55);display:flex;align-items:center;justify-content:center;z-index:50}
 .modal .box{background:#fff;border-radius:12px;max-width:720px;width:92%;max-height:86vh;overflow:auto;padding:20px}
 .err{color:var(--red);font-size:12px;margin-top:6px}
+
+#scr-chat{--ink:#175b57;background:#fff;border:1px solid var(--border);border-radius:18px;height:calc(100dvh - 40px);display:flex;flex-direction:column;overflow:hidden}
+#scr-chat .top{padding:14px 20px;border-bottom:1px solid var(--border);margin:0;gap:10px;flex-wrap:wrap}
+#chatSessions{max-width:min(240px,100%);border:1px solid var(--border);border-radius:8px;background:white;padding:6px}
+#chatHistory{min-height:0;flex:1;overflow:auto;padding:24px max(16px,calc((100% - 720px)/2));overflow-wrap:anywhere}
+#chatHistory:empty::before{content:'Чем помочь с проектом?';display:block;text-align:center;margin-top:12vh;font-size:clamp(20px,3vw,32px);color:var(--ink)}
+#chatHistory .bubble{white-space:pre-wrap;line-height:1.6;margin-bottom:20px}
+#chatHistory .me{width:fit-content;max-width:85%;margin-left:auto;background:#e6f3ee;padding:9px 15px;border-radius:16px 16px 3px 16px}
+#chatHistory .other{background:transparent;padding:0}
+.chat-compose,#draftPanel{width:min(94%,752px);margin:0 auto}
+.chat-compose{border:1px solid #becfca;border-radius:18px;padding:10px 12px;margin-bottom:14px;display:grid;grid-template-columns:auto 1fr auto;gap:8px;align-items:end}
+#chatAttachList{grid-column:1/-1}
+#chatAttachList:empty{display:none}
+#chatInput{resize:vertical;min-height:40px;max-height:18vh;width:100%;font:inherit;border:0;padding:8px}
+#draftPanel{max-height:30vh;overflow:auto;color:var(--ink);margin-bottom:8px}
+#draftPanel summary{cursor:pointer}
+@media(max-width:720px){.app{grid-template-columns:minmax(0,1fr)}.side{display:flex;flex-direction:row;overflow-x:auto;align-items:center}.side>*{flex:none}.main{padding:8px}.side .who{margin:0}#scr-chat{height:75dvh}}
 </style>
 </head>
 <body>
@@ -109,24 +126,18 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
 
     <section id="scr-chat" class="hidden">
       <div class="top"><h1>Чат <span class="sub" id="chatModeLabel" style="font-weight:400"></span></h1>
+        <select id="chatSessions" aria-label="История бесед" onchange="selectConversation(Number(this.value))"></select>
         <button class="btn sm" onclick="newChatSession()">+ Новый диалог</button>
       </div>
-      <div style="display:grid;grid-template-columns:1.6fr 1fr;gap:12px">
-        <div class="card" style="display:flex;flex-direction:column;min-height:60vh">
-          <div id="chatHistory" style="flex:1;overflow:auto;max-height:55vh;min-height:200px"></div>
-          <div id="chatAttachList" class="sub" style="margin-bottom:4px"></div>
-          <div class="inputline">
-            <label class="btn sm" for="chatFile" title="Прикрепить файл (txt, doc/docx/pdf/xlsx, dwg/dxf, картинки)">📎</label>
+      <div id="chatHistory" role="log" aria-label="Сообщения беседы"></div>
+      <details id="draftPanel" hidden><summary>Предложение к записи</summary><div id="chatDrafts"></div></details>
+      <div class="chat-compose">
+        <div id="chatAttachList" class="sub"></div>
+        <button class="btn" onclick="document.getElementById('chatFile').click()" aria-label="Прикрепить файл">＋</button>
             <input id="chatFile" type="file" multiple style="display:none" onchange="chatPickFiles(this)"
                    accept=".txt,.md,.csv,.tsv,.log,.json,.xml,.yaml,.yml,.doc,.docx,.rtf,.odt,.pdf,.xlsx,.dwg,.dxf,.png,.jpg,.jpeg,.gif,.webp,.bmp">
-            <input id="chatInput" placeholder="Сообщение…" onkeydown="if(event.key==='Enter')sendChat()">
-            <button class="btn primary" onclick="sendChat()">Отправить</button>
-          </div>
-        </div>
-        <div class="card">
-          <h3>Предложение к записи</h3>
-          <div id="chatDrafts"><p class="sub">Пока пусто. Черновики появятся здесь (попробуйте «/draft …»).</p></div>
-        </div>
+        <textarea id="chatInput" rows="2" aria-label="Сообщение агенту" placeholder="Напишите агенту…" onkeydown="if(event.key==='Enter' &amp;&amp; !event.shiftKey &amp;&amp; !event.isComposing){event.preventDefault();sendChat()}"></textarea>
+        <button class="btn primary" aria-label="Отправить сообщение" onclick="sendChat()">↑</button>
       </div>
     </section>
 
@@ -418,7 +429,7 @@ function enter(){
   document.getElementById('newQBtn').style.display=canQuestions?'':'none';
   updateQBadge(0);
   loadTooltips();
-  show('dashboard');
+  show('chat');
 }
 function updateQBadge(n){
   const b=document.getElementById('qBadge');
@@ -426,6 +437,7 @@ function updateQBadge(n){
   b.textContent=n;
 }
 function show(name){
+  ++chatRequest;
   document.querySelectorAll('.side a').forEach(a=>a.classList.toggle('active',a.dataset.s===name));
   document.querySelectorAll('main section').forEach(s=>s.classList.add('hidden'));
   document.getElementById('scr-'+name).classList.remove('hidden');
@@ -1026,7 +1038,7 @@ function saveHelp(){
   api('/help/'+HELP_SLUG,{method:'PUT',body:JSON.stringify({content_md:md})})
   .then(()=>{loadHelp();}).catch(alertErr);
 }
-let chatSessionId=null, chatES=null, chatLastId=0, chatFiles=[];
+let chatRequest=0, chatSessionId=null, chatES=null, chatLastId=0, chatFiles=[];
 function chatAttachHtml(atts){
   if(!atts||!atts.length) return '';
   const attMeta=a=>{
@@ -1046,9 +1058,9 @@ function chatAttachHtml(atts){
   }).join('')+'</div>';
 }
 function chatBubble(m){
-  if(m.role==='system') return `<div class="msg" style="text-align:center;color:var(--muted)">${m.content}</div>`;
+  if(m.role==='system') return `<div class="msg" style="text-align:center;color:var(--muted)">${escHtml(m.content || "")}</div>`;
   const mine=m.role==='user';
-  return `<div class="bubble ${mine?'me':'other'}"><b>${mine?'Я':'Агент'}:</b> ${m.content}${chatAttachHtml(m.attachments)}</div>`;
+  return `<div class="bubble ${mine?'me':'other'}"><b>${mine?'Я':'Агент'}:</b> ${escHtml(m.content || "")}${chatAttachHtml(m.attachments)}</div>`;
 }
 function chatPickFiles(inp){
   for(const f of inp.files) chatFiles.push(f);
@@ -1064,6 +1076,8 @@ function renderChatAttach(){
 function renderDrafts(m){
   let calls=[]; try{calls=JSON.parse(m.tool_calls_json||'[]')}catch(e){}
   calls.filter(c=>c.type==='draft').forEach(d=>{
+    document.getElementById('draftPanel').hidden=false;
+    document.getElementById('draftPanel').open=true;
     document.getElementById('chatDrafts').innerHTML=
       `<div class="card" style="margin-bottom:8px"><b>${d.title||'Черновик'}</b>
        <pre style="white-space:pre-wrap;font-size:12px">${d.content||''}</pre>
@@ -1088,49 +1102,59 @@ function openChatStream(sid){
     try{const d=JSON.parse(e.data); if(d.type==='message') appendChatMessage(d.message);}catch(err){}
   };
 }
-function loadChat(){
-  api('/chat/session',{method:'POST',body:JSON.stringify({})}).then(j=>{
-    chatSessionId=j.session.id;
-    document.getElementById('chatModeLabel').textContent=
-      j.session.role==='work'?'· режим «Работа»':'· режим «Обучение»';
-    document.getElementById('chatHistory').innerHTML='';
-    document.getElementById('chatDrafts').innerHTML='<p class="sub">Пока пусто. Черновики появятся здесь (попробуйте «/draft …»).</p>';
+async function selectConversation(sid, create=false){
+  const request=++chatRequest;
+  if(chatES){chatES.close();chatES=null;}
+  chatSessionId=null;
+  try{
+    if(!sid){
+      const result=await api('/chat/session',{method:'POST',body:JSON.stringify({new:create})});
+      sid=result.session.id;
+    }
+    const [history,list]=await Promise.all([api('/chat/history/'+sid),api('/chat/sessions')]);
+    if(request!==chatRequest)return;
+    const select=document.getElementById('chatSessions');
+    select.replaceChildren(...list.sessions.map(row=>new Option(row.title || ('Диалог №'+row.id),row.id)));
+    select.value=sid;
+    chatSessionId=sid;
     chatLastId=0;
-    api('/chat/history/'+chatSessionId).then(h=>{
-      h.messages.forEach(m=>appendChatMessage(m));
-      openChatStream(chatSessionId);
-    }).catch(alertErr);
-  }).catch(alertErr);
+    document.getElementById('chatModeLabel').textContent=history.session.role==='work'?'· Работа':'· Обучение';
+    document.getElementById('chatHistory').replaceChildren();
+    document.getElementById('chatDrafts').replaceChildren();
+    document.getElementById('draftPanel').hidden=true;
+    document.getElementById('chatInput').value='';
+    chatFiles=[]; renderChatAttach();
+    history.messages.forEach(appendChatMessage);
+    openChatStream(sid);
+  }catch(e){if(request===chatRequest)alertErr(e);}
 }
-function newChatSession(){
-  api('/chat/session',{method:'POST',body:JSON.stringify({new:true})}).then(j=>{
-    chatSessionId=j.session.id;
-    document.getElementById('chatModeLabel').textContent=
-      j.session.role==='work'?'· режим «Работа»':'· режим «Обучение»';
-    document.getElementById('chatHistory').innerHTML='';
-    document.getElementById('chatDrafts').innerHTML='<p class="sub">Новый диалог.</p>';
-    chatLastId=0;
-    if(chatES){chatES.close();}
-    openChatStream(chatSessionId);
-  }).catch(alertErr);
-}
+function loadChat(){selectConversation(null);}
+function newChatSession(){selectConversation(null,true);}
+let sendingChat=false;
 async function sendChat(){
   const inp=document.getElementById('chatInput');
-  const text=inp.value.trim();
-  if((!text && !chatFiles.length) || !chatSessionId)return;
-  const attachIds=[];
+  const text=inp.value.trim(), sid=chatSessionId, files=[...chatFiles];
+  if(sendingChat || (!text && !files.length) || !sid)return;
+  sendingChat=true;
   try{
-    for(const f of chatFiles){
-      const fd=new FormData(); fd.append('session_id', chatSessionId); fd.append('file', f);
+    const ids=[];
+    for(const file of files){
+      const fd=new FormData();
+      fd.append('session_id',sid); fd.append('file',file);
       const r=await fetch('/api/chat/upload',{method:'POST',body:fd});
-      const j=await r.json().catch(()=>({}));
-      if(!r.ok) throw new Error(j.error||('HTTP '+r.status));
-      attachIds.push(j.attachment.id);
+      const result=await r.json();
+      if(!r.ok)throw new Error(result.error || 'Ошибка загрузки');
+      ids.push(result.attachment.id);
     }
-  }catch(e){ alert('Не удалось загрузить файл: '+e.message); return; }
-  inp.value=''; chatFiles=[]; renderChatAttach();
-  api('/chat/message',{method:'POST',body:JSON.stringify({session_id:chatSessionId,content:text,attachment_ids:attachIds})})
-  .catch(alertErr);
+    await api('/chat/message',{method:'POST',body:JSON.stringify({session_id:sid,content:text,attachment_ids:ids})});
+    if(chatSessionId===sid){
+      if(inp.value.trim()===text)inp.value='';
+      chatFiles=chatFiles.filter(f=>!files.includes(f)); renderChatAttach();
+      const option=document.getElementById('chatSessions').selectedOptions[0];
+      if(option && option.text==='Диалог №'+sid && text)option.text=text.slice(0,64);
+    }
+  }catch(e){alertErr(e);}
+  finally{sendingChat=false;}
 }
 function confirmDraft(draftId, decision){
   let edited='';
