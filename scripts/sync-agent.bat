@@ -12,13 +12,13 @@ echo locked > scripts\sync.lock
 echo %date% %time% sync start >> scripts\sync.log
 git add -A >> scripts\sync.log 2>&1
 git commit -q -m "agent memory: автосинхронизация %date% %time%" >> scripts\sync.log 2>&1
-git pull --rebase --autostash origin main >> scripts\sync.log 2>&1
+git pull --rebase --autostash >> scripts\sync.log 2>&1
 if errorlevel 1 (
   echo %date% %time% конфликт/ошибка pull — продолжаю без push >> scripts\sync.log
   del scripts\sync.lock
   exit /b 0
 )
-git push origin main >> scripts\sync.log 2>&1
+git -c push.default=current push origin >> scripts\sync.log 2>&1
 if errorlevel 1 echo %date% %time% push не удался — повторится в следующем цикле >> scripts\sync.log
 echo %date% %time% sync done >> scripts\sync.log
 
