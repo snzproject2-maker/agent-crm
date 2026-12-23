@@ -27,6 +27,7 @@ import yaml
 import audit
 import context_builder
 import engineering_client
+import engineering_tasks
 import pdf_memory
 import structural_register
 import tools
@@ -735,7 +736,15 @@ def execute_task(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
     limits = cfg["limits"]
     assigned = cfg.get("execution", {}).get("assigned_status", "queue")
     tasks = crm.tasks()
-    candidates = [t for t in tasks if t.get("status") == assigned]
+    candidates = [t for t in tasks if t.get("operation") and t.get("claimable")
+                  and t["status"] in ("queue", "in_progress")]
+    if candidates:
+        if dry_run:
+            print(f"[runtime] инженерная задача #{candidates[0]['id']}: {candidates[0]['operation']}")
+        else:
+            engineering_tasks.execute(crm, candidates[0])
+        return True
+    candidates = [t for t in tasks if not t.get("operation") and t.get("status") == assigned]
     if not candidates:
         print(f"[runtime] задач в статусе '{assigned}' нет")
         return False

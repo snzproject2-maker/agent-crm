@@ -6,7 +6,9 @@ Flask + SQLite. Роли: admin / architect / student (+agent сервис). API
 Доска экспортируется в crm/board.md (формат Obsidian Kanban).
 """
 import base64
+import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -18,6 +20,7 @@ import secrets
 import time
 import urllib.error
 import urllib.request
+from zipfile import BadZipFile, ZipFile
 from datetime import datetime, date, timedelta
 
 import paramiko
@@ -215,6 +218,12 @@ def init_db():
         if "tooltips_enabled" not in cols:
             db.execute("ALTER TABLE users ADD COLUMN tooltips_enabled INTEGER NOT NULL DEFAULT 1")
         tcols = [r[1] for r in db.execute("PRAGMA table_info(tasks)").fetchall()]
+        if "operation" not in tcols:
+            db.execute("ALTER TABLE tasks ADD COLUMN operation TEXT NOT NULL DEFAULT ''")
+        db.execute("""CREATE TABLE IF NOT EXISTS engineering_jobs(
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id), filename TEXT NOT NULL,
+            source BLOB NOT NULL, layer TEXT NOT NULL, token TEXT, expires REAL,
+            error TEXT, result BLOB)""")
         if "lesson_num" not in tcols:
             db.execute("ALTER TABLE tasks ADD COLUMN lesson_num TEXT DEFAULT ''")
         if "reminded" not in tcols:
@@ -334,6 +343,9 @@ def task_full(task_id):
     t["creator"] = q1("SELECT id,username,display,role FROM users WHERE id=?", (t["creator_id"],))
     t["comments"] = q("SELECT c.*, u.display author, u.role FROM comments c "
                       "JOIN users u ON u.id=c.user_id WHERE c.task_id=? ORDER BY c.id", (task_id,))
+    if t["operation"]:
+        t["engineering"] = q1("SELECT filename, layer, error, result IS NOT NULL AS ready "
+                              "FROM engineering_jobs WHERE task_id=?", (task_id,))
     return t
 
 
@@ -375,12 +387,24 @@ def api_tasks():
     if err:
         return err, code
     if u["role"] == "student":
-        rows = q("SELECT t.*, u.display assignee_name FROM tasks t JOIN users u ON u.id=t.assignee_id "
+        rows = q("SELECT t.*, u.display assignee_name, j.filename AS source_name, "
+                 "(j.error IS NULL AND j.result IS NULL AND (j.token IS NULL OR j.expires<strftime('%s','now')+0)) AS claimable "
+                 "FROM tasks t JOIN users u ON u.id=t.assignee_id LEFT JOIN engineering_jobs j ON t.id=j.task_id "
                  "WHERE t.assignee_id=? ORDER BY t.due, t.id", (u["id"],))
     else:
-        rows = q("SELECT t.*, u.display assignee_name FROM tasks t JOIN users u ON u.id=t.assignee_id "
+        rows = q("SELECT t.*, u.display assignee_name, j.filename AS source_name, "
+                 "(j.error IS NULL AND j.result IS NULL AND (j.token IS NULL OR j.expires<strftime('%s','now')+0)) AS claimable "
+                 "FROM tasks t JOIN users u ON u.id=t.assignee_id LEFT JOIN engineering_jobs j ON t.id=j.task_id "
                  "ORDER BY t.due, t.id")
     return jsonify({"tasks": rows})
+
+
+@app.get("/api/tasks/assignees")
+def task_assignees():
+    _, err, code = require_role("admin", "architect", "agent")
+    if err:
+        return err, code
+    return jsonify(users=q("SELECT id, display FROM users WHERE role='student' AND active=1 ORDER BY display"))
 
 
 @app.route("/api/tasks", methods=["POST"])
@@ -388,20 +412,39 @@ def api_create_task():
     u, err, code = require_role("admin", "architect", "agent")
     if err:
         return err, code
-    data = request.get_json(silent=True) or {}
+    data = request.form if request.mimetype == "multipart/form-data" else request.get_json(silent=True) or {}
+    operation = data.get("operation", "")
+    if operation and operation not in ENGINEERING_TYPES:
+        return jsonify(error="Неизвестная операция"), 400
+    if operation:
+        upload = request.files.get("source")
+        if not upload or os.path.splitext(upload.filename)[1].lower() not in ENGINEERING_TYPES[operation]:
+            return jsonify(error="Приложите исходный файл нужного формата"), 400
+        source = upload.stream.read(CHAT_UPLOAD_MAX_BYTES + 1)
+        if not 0 < len(source) <= CHAT_UPLOAD_MAX_BYTES:
+            return jsonify(error="Требуется непустой файл до 20 МиБ"), 400
     title = (data.get("title") or "").strip()
     if not title:
         return jsonify({"error": "нужен заголовок"}), 400
     assignee_id = data.get("assignee_id")
     assignee = q1("SELECT * FROM users WHERE id=?", (assignee_id,)) if assignee_id else None
+    if operation:
+        assignee = q1("SELECT * FROM users WHERE role='agent' AND active=1 ORDER BY id LIMIT 1")
+        assignee_id = assignee["id"] if assignee else None
     if not assignee:
         return jsonify({"error": "выберите исполнителя"}), 400
     status = data.get("status") if data.get("status") in STATUS_COL else "queue"
-    q("INSERT INTO tasks(title,description,assignee_id,creator_id,status,module,lesson_num,due,created,updated) "
-      "VALUES(?,?,?,?,?,?,?,?,?,?)",
-      (title, data.get("description", ""), assignee_id, u["id"], status,
-       data.get("module", "00"), data.get("lesson_num", ""), data.get("due", ""), now(), now()))
-    tid = q1("SELECT last_insert_rowid() id")["id"]
+    if operation:
+        status = "queue"
+    with _lock, db:
+        tid = db.execute(
+            "INSERT INTO tasks(title,description,assignee_id,creator_id,status,module,lesson_num,due,created,updated,operation) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (title, data.get("description", ""), assignee_id, u["id"], status, data.get("module", "00"),
+             data.get("lesson_num", ""), data.get("due", ""), now(), now(), operation)).lastrowid
+        if operation:
+            db.execute("INSERT INTO engineering_jobs(task_id,filename,source,layer) VALUES(?,?,?,?)",
+                       (tid, os.path.basename(upload.filename), source, data.get("layer", "").strip()))
     log_event(u["id"], f"создал задачу «{title}» для {assignee['display']}")
     export_board()
     return jsonify({"ok": True, "id": tid}), 201
@@ -431,6 +474,8 @@ def api_task_move(tid):
     new = (request.get_json(silent=True) or {}).get("to")
     if new not in STATUS_COL:
         return jsonify({"error": "неверный статус"}), 400
+    if t["operation"] and (t["status"], new) != ("review", "done"):
+        return jsonify(error="Ход инженерной задачи определяет обработчик. Для повторного запуска откройте карточку."), 409
     if u["role"] == "student":
         if t["assignee_id"] != u["id"]:
             return jsonify({"error": "нет прав"}), 403
@@ -461,6 +506,102 @@ def api_task_comment(tid):
     q("INSERT INTO comments(task_id,user_id,body,created) VALUES(?,?,?,?)", (tid, u["id"], body, now()))
     log_event(u["id"], f"комментарий к задаче «{t['title']}»")
     return jsonify({"ok": True, "task": task_full(tid)})
+
+
+ENGINEERING_TYPES = {"lira": {".lir"}, "cad": {".dwg", ".dxf"}}
+ENGINEERING_RESULTS = {"lira": "displacements.xlsx", "cad": "objects.csv"}
+
+
+def valid_engineering_result(operation, data):
+    if operation == "cad":
+        try:
+            header = data.split(b"\n", 1)[0].decode("utf-8-sig").strip()
+            return next(csv.reader([header])) == ["handle", "layer", "type", "units", "geometry_json"]
+        except (ValueError, csv.Error, StopIteration):
+            return False
+    try:
+        with ZipFile(io.BytesIO(data)) as book:
+            sheet = book.getinfo("worksheets/sheet1.xml")
+            return 0 < sheet.file_size <= 32 * 1024 * 1024 and bool(book.read(sheet))
+    except (BadZipFile, KeyError, OSError, RuntimeError, ValueError):
+        return False
+
+
+@app.get("/api/tasks/<int:tid>/file/<kind>")
+def engineering_file(tid, kind):
+    user, err, code = require_role()
+    if err:
+        return err, code
+    if kind not in ("source", "result"):
+        return jsonify(error="Файл не найден"), 404
+    row = q1(f"SELECT j.{kind} AS data,j.filename,t.operation FROM engineering_jobs j "
+             "JOIN tasks t ON t.id=j.task_id WHERE t.id=? AND (?<>'student' OR t.assignee_id=?)",
+             (tid, user["role"], user["id"]))
+    if not row or row["data"] is None:
+        return jsonify(error="Файл не найден"), 404
+    name = row["filename"] if kind == "source" else ENGINEERING_RESULTS[row["operation"]]
+    return send_file(io.BytesIO(row["data"]), download_name=name, as_attachment=True)
+
+
+@app.post("/api/tasks/<int:tid>/engineering/claim")
+def engineering_claim(tid):
+    user, err, code = require_role("agent")
+    if err:
+        return err, code
+    token = secrets.token_hex(24)
+    with _lock, db:
+        changed = db.execute("UPDATE engineering_jobs SET token=?, expires=? WHERE task_id=? "
+                             "AND error IS NULL AND result IS NULL AND (token IS NULL OR expires<?) "
+                             "AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND status IN ('queue','in_progress'))",
+                             (token, time.time()+600, tid, time.time(), tid)).rowcount
+        if not changed:
+            return jsonify(error="Задача уже взята или завершена"), 409
+        db.execute("UPDATE tasks SET status='in_progress', updated=? WHERE id=?", (now(), tid))
+        job = db.execute("SELECT filename,layer FROM engineering_jobs WHERE task_id=?", (tid,)).fetchone()
+    export_board()
+    return jsonify(token=token, **dict(job))
+
+
+@app.post("/api/tasks/<int:tid>/engineering/finish")
+def engineering_finish(tid):
+    user, err, code = require_role("agent")
+    if err:
+        return err, code
+    error = request.form.get("error", "").strip()[:1000]
+    summary = request.form.get("summary", "").strip()[:4000]
+    upload = request.files.get("result")
+    result = upload.stream.read(CHAT_UPLOAD_MAX_BYTES+1) if upload else None
+    if not error and (not result or len(result)>CHAT_UPLOAD_MAX_BYTES or not summary):
+        return jsonify(error="Требуются результат до 20 МиБ и итог операции"), 400
+    task = q1("SELECT operation FROM tasks WHERE id=?", (tid,))
+    if not error and (not task or not valid_engineering_result(task["operation"], result)):
+        return jsonify(error="Неверный формат результата операции"), 400
+    with _lock, db:
+        changed = db.execute("UPDATE engineering_jobs SET token=NULL,expires=NULL,error=?,result=? "
+                             "WHERE task_id=? AND token=?",
+                             (error or None, None if error else result, tid, request.form.get("token"))).rowcount
+        if not changed:
+            return jsonify(error="Попытка устарела"), 409
+        db.execute("UPDATE tasks SET status=?,updated=? WHERE id=?",
+                   ("in_progress" if error else "review", now(), tid))
+        db.execute("INSERT INTO comments(task_id,user_id,body,created) VALUES(?,?,?,?)",
+                   (tid,user["id"],error or summary,now()))
+    export_board()
+    return jsonify(ok=True)
+
+
+@app.post("/api/tasks/<int:tid>/engineering/retry")
+def engineering_retry(tid):
+    _, err, code = require_role("admin", "architect", "agent")
+    if err:
+        return err, code
+    with _lock, db:
+        if not db.execute("UPDATE engineering_jobs SET error=NULL WHERE task_id=? AND error IS NOT NULL",
+                          (tid,)).rowcount:
+            return jsonify(error="Повтор доступен после ошибки"), 409
+        db.execute("UPDATE tasks SET status='queue', updated=? WHERE id=?", (now(),tid))
+    export_board()
+    return jsonify(ok=True)
 
 
 # --- dashboard -----------------------------------------------------------------
@@ -1020,7 +1161,7 @@ def run_automation():
     if s.get("auto_approve_enabled") == "1":
         hours = int(s.get("auto_approve_hours", "48") or 48)
         cutoff = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M")
-        rows = q("SELECT * FROM tasks WHERE status='review' AND updated<=?", (cutoff,))
+        rows = q("SELECT * FROM tasks WHERE status='review' AND operation='' AND updated<=?", (cutoff,))
         for t in rows:
             q("UPDATE tasks SET status='done', auto_approved=1, updated=? WHERE id=?", (now(), t["id"]))
             log_event(agent_id, f"[авто] задача «{t['title']}» принята автоматически "
