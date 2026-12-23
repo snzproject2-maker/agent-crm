@@ -24,6 +24,7 @@ from zipfile import BadZipFile, ZipFile
 from datetime import datetime, date, timedelta
 
 import paramiko
+import project_space
 from flask import Flask, request, jsonify, session, send_from_directory, send_file, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -211,6 +212,11 @@ def init_db():
             fallback_model TEXT NOT NULL DEFAULT ''
         );
         """)
+        db.executescript(project_space.SCHEMA)
+        if "stage" not in {r[1] for r in db.execute("PRAGMA table_info(project_reviews)")}:
+            db.execute("ALTER TABLE project_reviews ADD COLUMN stage TEXT NOT NULL DEFAULT 'Координация разделов'")
+        if "project_id" not in {r[1] for r in db.execute("PRAGMA table_info(chat_sessions)")}:
+            db.execute("ALTER TABLE chat_sessions ADD COLUMN project_id INTEGER REFERENCES projects(id)")
         # миграции для уже существующей базы
         cols = [r[1] for r in db.execute("PRAGMA table_info(users)").fetchall()]
         if "active" not in cols:
@@ -218,6 +224,8 @@ def init_db():
         if "tooltips_enabled" not in cols:
             db.execute("ALTER TABLE users ADD COLUMN tooltips_enabled INTEGER NOT NULL DEFAULT 1")
         tcols = [r[1] for r in db.execute("PRAGMA table_info(tasks)").fetchall()]
+        if "project_file_id" not in tcols:
+            db.execute("ALTER TABLE tasks ADD COLUMN project_file_id INTEGER REFERENCES project_files(id)")
         if "operation" not in tcols:
             db.execute("ALTER TABLE tasks ADD COLUMN operation TEXT NOT NULL DEFAULT ''")
         db.execute("""CREATE TABLE IF NOT EXISTS engineering_jobs(
@@ -335,6 +343,9 @@ def require_role(*roles):
     return u, None, None
 
 
+project_access = project_space.register(app, db, _lock, q, q1, require_role, now)
+
+
 def task_full(task_id):
     t = q1("SELECT * FROM tasks WHERE id=?", (task_id,))
     if not t:
@@ -415,13 +426,25 @@ def api_create_task():
     operation = data.get("operation", "")
     if operation and operation not in ENGINEERING_TYPES:
         return jsonify(error="Неизвестная операция"), 400
+    fid = data.get("project_file_id") or None
     if operation:
-        upload = request.files.get("source")
-        if not upload or os.path.splitext(upload.filename)[1].lower() not in ENGINEERING_TYPES[operation]:
+        if fid:
+            meta = q1("SELECT project,name FROM project_files WHERE id=?", (fid,))
+            if not meta:
+                return jsonify(error="Версия документа не найдена"), 404
+            project_access(meta["project"])
+            filename = meta["name"]
+            source = q1("SELECT data FROM project_files WHERE id=?", (fid,))["data"]
+        else:
+            upload = request.files.get("source")
+            filename = upload.filename if upload else ""
+            source = upload.stream.read(CHAT_UPLOAD_MAX_BYTES + 1) if upload else b""
+        if os.path.splitext(filename)[1].lower() not in ENGINEERING_TYPES[operation]:
             return jsonify(error="Приложите исходный файл нужного формата"), 400
-        source = upload.stream.read(CHAT_UPLOAD_MAX_BYTES + 1)
         if not 0 < len(source) <= CHAT_UPLOAD_MAX_BYTES:
             return jsonify(error="Требуется непустой файл до 20 МиБ"), 400
+    elif fid:
+        return jsonify(error="Укажите инженерную операцию"), 400
     title = (data.get("title") or "").strip()
     if not title:
         return jsonify({"error": "нужен заголовок"}), 400
@@ -437,13 +460,13 @@ def api_create_task():
         status = "queue"
     with _lock, db:
         tid = db.execute(
-            "INSERT INTO tasks(title,description,assignee_id,creator_id,status,module,lesson_num,due,created,updated,operation) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO tasks(title,description,assignee_id,creator_id,status,module,lesson_num,due,created,updated,operation,project_file_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (title, data.get("description", ""), assignee_id, u["id"], status, data.get("module", "00"),
-             data.get("lesson_num", ""), data.get("due", ""), now(), now(), operation)).lastrowid
+             data.get("lesson_num", ""), data.get("due", ""), now(), now(), operation, fid)).lastrowid
         if operation:
             db.execute("INSERT INTO engineering_jobs(task_id,filename,source,layer) VALUES(?,?,?,?)",
-                       (tid, os.path.basename(upload.filename), source, data.get("layer", "").strip()))
+                       (tid, os.path.basename(filename), source, data.get("layer", "").strip()))
     log_event(u["id"], f"создал задачу «{title}» для {assignee['display']}")
     export_board()
     return jsonify({"ok": True, "id": tid}), 201
@@ -2430,15 +2453,17 @@ def api_chat_session():
     if err:
         return err, code
     data = request.get_json(silent=True) or {}
+    pid = data.get("project_id")
+    if pid is not None:
+        project_access(pid)
     if not data.get("new"):
-        row = q1("SELECT * FROM chat_sessions WHERE user_id=? AND status='open' "
-                 "ORDER BY id DESC LIMIT 1", (u["id"],))
+        row = q1("SELECT * FROM chat_sessions WHERE user_id=? AND status='open' AND project_id IS ? "
+                 "ORDER BY id DESC LIMIT 1", (u["id"], pid))
         if row:
             return jsonify({"session": row})
-    mode = chat_mode_for(u["role"])
-    q("INSERT INTO chat_sessions(user_id, role, started_at, status) VALUES(?,?,?,'open')",
-      (u["id"], mode, now()))
-    sid = q1("SELECT last_insert_rowid() id")["id"]
+    with _lock, db:
+        sid = db.execute("INSERT INTO chat_sessions(user_id,role,started_at,status,project_id) "
+                         "VALUES(?,?,?,'open',?)", (u["id"],chat_mode_for(u["role"]),now(),pid)).lastrowid
     row = q1("SELECT * FROM chat_sessions WHERE id=?", (sid,))
     return jsonify({"session": row}), 201
 
@@ -2448,12 +2473,15 @@ def api_chat_sessions():
     u, err, code = require_role("admin", "architect", "student")
     if err:
         return err, code
+    pid = request.args.get("project_id", type=int)
+    if pid is not None:
+        project_access(pid)
     rows = q("""SELECT s.id, s.started_at,
                        (SELECT substr(m.content, 1, 64) FROM chat_messages m
                         WHERE m.session_id=s.id AND m.role='user' AND m.content!=''
                         ORDER BY m.id LIMIT 1) AS title
-                FROM chat_sessions s WHERE s.user_id=? AND s.status='open'
-                ORDER BY s.id DESC""", (u["id"],))
+                FROM chat_sessions s WHERE s.user_id=? AND s.status='open' AND s.project_id IS ?
+                ORDER BY s.id DESC""", (u["id"], pid))
     return jsonify({"sessions": rows})
 
 

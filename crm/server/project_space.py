@@ -1,12 +1,13 @@
 """Реестр документов и передач между разделами рабочего проекта."""
 import io
 from pathlib import Path
-import sqlite3
 
 from flask import abort, jsonify, request, send_file
 from project_preview import preview, PreviewError
 
 FORMATS = {".pdf", ".dwg", ".dxf", ".doc", ".docx", ".lir", ".ifc", ".xlsx"}
+STAGES = ("Исходные данные и ГП", "Эскиз и модель АР", "Опалубочные планы КЖ",
+          "Расчёт и корректировка", "Координация разделов", "Проверка и выпуск")
 LIMIT = 20 * 1024 * 1024
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY, name TEXT NOT NULL, owner INTEGER NOT NULL);
@@ -60,13 +61,16 @@ def register(app, db, lock, q, q1, require_role, now):
 
     @app.get(prefix + "/<int:pid>")
     def project_register(pid):
-        access(pid)
+        u = access(pid)
         files = q("SELECT f.id,series,revision,name,section,block,floor,display AS author,f.created "
                   "FROM project_files f JOIN users u ON u.id=f.author WHERE project=? ORDER BY f.id DESC", (pid,))
         reviews = q("SELECT r.*,u.display AS initiator,v.display AS checked_by FROM project_reviews r "
                     "JOIN users u ON r.author=u.id LEFT JOIN users v ON r.reviewer=v.id "
                     "WHERE project=? ORDER BY r.id DESC", (pid,))
-        return jsonify(files=files, reviews=reviews)
+        tasks = q("SELECT t.id,t.title,t.status,t.project_file_id FROM tasks t JOIN project_files f "
+                  "ON t.project_file_id=f.id WHERE f.project=? AND (?!='student' OR t.assignee_id=?) "
+                  "ORDER BY t.id DESC", (pid,u["role"],u["id"]))
+        return jsonify(files=files, reviews=reviews, tasks=tasks, stages=STAGES)
 
     @app.post(prefix + "/<int:pid>/files")
     def add_file(pid):
@@ -85,8 +89,8 @@ def register(app, db, lock, q, q1, require_role, now):
             db.execute("BEGIN IMMEDIATE")
             revision = 1
             if series:
-                last = db.execute("SELECT * FROM (SELECT revision,section,block,floor,name FROM project_files "
-                                  "WHERE project=? AND series=? ORDER BY revision DESC LIMIT 1)", (pid,series)).fetchone()
+                last = db.execute("SELECT revision,section,block,floor,name FROM project_files "
+                                  "WHERE project=? AND series=? ORDER BY revision DESC LIMIT 1", (pid,series)).fetchone()
                 if not last:
                     abort(404)
                 if Path(last["name"]).suffix.lower() != Path(name).suffix.lower():
@@ -137,12 +141,15 @@ def register(app, db, lock, q, q1, require_role, now):
         file_in(pid, source)
         if reference:
             file_in(pid, reference)
+        stage = body.get("stage", "Координация разделов")
+        if stage not in STAGES:
+            return jsonify(error="Неизвестный этап"), 400
         kind = body.get("kind")
         note, recipient = [str(body.get(k) or "").strip() for k in ("note","recipient")]
         if kind not in ("Замечание","Передача на согласование","Запрос исходных данных") or not recipient or not note:
             return jsonify(error="Укажите вид записи, адресата и содержание"), 400
-        q("INSERT INTO project_reviews(project,source,reference,kind,recipient,note,author,created) "
-          "VALUES(?,?,?,?,?,?,?,?)", (pid,source,reference,kind,recipient[:100],note[:4000],u["id"],now()))
+        q("INSERT INTO project_reviews(project,source,reference,kind,recipient,note,author,created,stage) "
+          "VALUES(?,?,?,?,?,?,?,?,?)", (pid,source,reference,kind,recipient[:100],note[:4000],u["id"],now(),stage))
         return jsonify(ok=True), 201
 
     @app.post(prefix + "/<int:pid>/reviews/<int:rid>/resolve")

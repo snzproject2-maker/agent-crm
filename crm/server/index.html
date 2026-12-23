@@ -79,6 +79,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
 #draftPanel summary{cursor:pointer}
 @media(max-width:720px){.app{grid-template-columns:minmax(0,1fr)}.side{display:flex;flex-direction:row;overflow-x:auto;align-items:center}.side>*{flex:none}.main{padding:8px}.side .who{margin:0}#scr-chat{height:75dvh}}
 </style>
+<link rel="stylesheet" href="/static/workspace.css">
 </head>
 <body>
 <div id="loginWrap" class="login">
@@ -93,7 +94,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
   <nav class="side">
     <div class="logo">🧠 Второй мозг</div>
     <a class="active" data-s="dashboard" onclick="show('dashboard')">📊 Дашборд</a>
-    <a data-s="chat" onclick="show('chat')">💬 Чат</a>
+    <a data-s="chat" onclick="show('chat')">◫ Мастерская</a>
     <a data-s="board" onclick="show('board')">📋 Доска задач</a>
     <a data-s="course" onclick="show('course')">📚 Курс</a>
     <a data-s="help" onclick="show('help')">❓ Памятка</a>
@@ -125,7 +126,46 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
     </section>
 
     <section id="scr-chat" class="hidden">
-      <div class="top"><h1>Чат <span class="sub" id="chatModeLabel" style="font-weight:400"></span></h1>
+      <header class="ws-head">
+        <div><span class="ws-kicker">Рабочий проект</span><h1>Мастерская</h1></div>
+        <select id="wsProjects" aria-label="Проект"></select>
+        <button class="btn sm" id="wsNewProject">＋ Проект</button>
+        <details class="ws-settings"><summary>Панели</summary><div>
+          <label><input id="wsFilesToggle" type="checkbox" checked> Файлы</label>
+          <label><input id="wsHistoryToggle" type="checkbox" checked> История</label>
+          <button class="btn sm" id="wsReset">Исходные размеры</button>
+        </div></details>
+      </header>
+      <div id="wsGrid">
+        <aside id="wsExplorer">
+          <div class="ws-panel-heading"><h2>Файлы проекта</h2><button class="ws-icon" id="wsUpload" title="Добавить файл" aria-label="Добавить файл">＋</button></div>
+          <div id="wsTree"></div>
+        </aside>
+        <div class="ws-grip" id="wsLeftGrip" role="separator" aria-label="Ширина панели файлов" aria-orientation="vertical" tabindex="0"></div>
+        <div id="wsCenter">
+          <div class="ws-tabs" id="wsTabs" aria-label="Открытые документы"></div>
+          <div id="wsToolbar"><span id="wsMeta"></span>
+            <button class="ws-icon" id="wsZoomOut" title="Уменьшить">−</button><button class="ws-icon" id="wsZoomIn" title="Увеличить">＋</button>
+            <a id="wsOriginal" hidden>Исходник ↓</a>
+          </div>
+          <div id="wsViewer"></div>
+          <div id="wsActions" hidden>
+            <button id="wsRev">Новая версия</button><button id="wsReview">Передать / замечание</button>
+            <button id="wsToChat">Приложить к диалогу</button><button id="wsTask" hidden>Задача агенту</button>
+          </div>
+        </div>
+        <div class="ws-grip" id="wsRightGrip" role="separator" aria-label="Ширина правой панели" aria-orientation="vertical" tabindex="0"></div>
+        <aside id="wsRight">
+          <div id="wsHistory"><div class="ws-panel-heading"><h2>История проекта</h2><button id="wsRefresh" class="ws-icon" aria-label="Обновить историю">↻</button></div>
+            <details><summary>Этапы проектирования</summary><div id="wsStages"></div></details>
+            <details open><summary>Передачи и замечания</summary><div id="wsReviews"></div></details>
+            <details><summary>Версии документов</summary><div id="wsVersions"></div></details>
+            <details><summary>Задачи агента</summary><div id="wsTaskList"></div></details>
+            <details><summary>Диалоги</summary><div id="wsConversations"></div></details>
+          </div>
+          <div class="ws-grip horizontal" id="wsBottomGrip" role="separator" aria-label="Высота истории" aria-orientation="horizontal" tabindex="0"></div>
+          <div id="wsDialog">
+      <div class="top"><h2>Диалог <span class="sub" id="chatModeLabel" style="font-weight:400"></span></h2>
         <select id="chatSessions" aria-label="История бесед" onchange="selectConversation(Number(this.value))"></select>
         <button class="btn sm" onclick="newChatSession()">+ Новый диалог</button>
       </div>
@@ -139,6 +179,10 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
         <textarea id="chatInput" rows="2" aria-label="Сообщение агенту" placeholder="Напишите агенту…" onkeydown="if(event.key==='Enter' &amp;&amp; !event.shiftKey &amp;&amp; !event.isComposing){event.preventDefault();sendChat()}"></textarea>
         <button class="btn primary" aria-label="Отправить сообщение" onclick="sendChat()">↑</button>
       </div>
+          </div>
+        </aside>
+      </div>
+      <div id="wsStatus" role="status"></div>
     </section>
 
     <section id="scr-board" class="hidden">
@@ -365,7 +409,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
       <option value="">Обычная задача</option><option value="lira">ЛИРА · расчёт готовой модели</option>
       <option value="cad">AutoCAD · таблица объектов чертежа</option></select></label>
     <div id="engineeringInputs" hidden>
-      <label>Исходный файл до 20 МиБ <input type="file" id="ntSource"></label>
+      <label>Исходный файл до 20 МиБ <input type="file" id="ntSource" onchange="this.removeAttribute('data-version')"></label>
       <input id="ntLayer" placeholder="Слой чертежа (все, если пусто)">
     </div>
     <select id="ntStudent" style="margin-right:8px"></select>
@@ -410,6 +454,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
   </div>
 </div>
 
+<script src="/static/workspace.js"></script>
 <script>
 let ME=null, TASKS=[], USERS=[], COURSE=[], QUESTIONS=[], KB_POLL=null;
 const STATUS={queue:'Очередь',in_progress:'В работе',review:'На проверке',done:'Готово'};
@@ -421,7 +466,7 @@ function login(){
   .then(j=>{ME=j.user;enter();})
   .catch(e=>document.getElementById('loginErr').textContent=e.message);
 }
-function logout(){api('/logout',{method:'POST'}).finally(()=>{ME=null;document.getElementById('app').classList.add('hidden');document.getElementById('loginWrap').classList.remove('hidden');});}
+function logout(){workspace.leave();api('/logout',{method:'POST'}).finally(()=>{ME=null;document.getElementById('app').classList.add('hidden');document.getElementById('loginWrap').classList.remove('hidden');});}
 let healthTimer=null;
 function enter(){
   document.getElementById('loginWrap').classList.add('hidden');
@@ -590,6 +635,7 @@ function openNewTask(){
     document.getElementById('ntStudent').innerHTML=j.users.map(u=>`<option value="${u.id}">${escHtml(u.display)}</option>`).join('');
     document.getElementById('ntOperation').value='';
     document.getElementById('ntSource').value='';
+    delete document.getElementById('ntSource').dataset.version;
     document.getElementById('ntLayer').value='';
     taskOperationChanged();
     openModal('newTaskModal');
@@ -616,7 +662,7 @@ function createTask(){
     if(!file){alert('Приложите исходный файл');return;}
     const form=new FormData();
     Object.entries(b).forEach(([key,value])=>form.set(key,value));
-    form.set('operation',op);form.set('layer',document.getElementById('ntLayer').value);form.set('source',file);
+    form.set('operation',op);form.set('layer',document.getElementById('ntLayer').value);if(document.getElementById('ntSource').dataset.version)form.set('project_file_id',document.getElementById('ntSource').dataset.version);else form.set('source',file);
     submission=fetch('/api/tasks',{method:'POST',body:form}).then(async r=>{
       if(!r.ok)throw new Error((await r.json()).error||'Ошибка загрузки');
     });
@@ -1148,14 +1194,15 @@ async function selectConversation(sid, create=false){
   chatSessionId=null;
   try{
     if(!sid){
-      const result=await api('/chat/session',{method:'POST',body:JSON.stringify({new:create})});
+      const result=await api('/chat/session',{method:'POST',body:JSON.stringify({new:create,project_id:workspace.projectId})});
       sid=result.session.id;
     }
-    const [history,list]=await Promise.all([api('/chat/history/'+sid),api('/chat/sessions')]);
+    const [history,list]=await Promise.all([api('/chat/history/'+sid),api('/chat/sessions'+(workspace.projectId?'?project_id='+workspace.projectId:''))]);
     if(request!==chatRequest)return;
     const select=document.getElementById('chatSessions');
     select.replaceChildren(...list.sessions.map(row=>new Option(row.title || ('Диалог №'+row.id),row.id)));
     select.value=sid;
+    workspace.conversations(list.sessions,sid);
     chatSessionId=sid;
     chatLastId=0;
     document.getElementById('chatModeLabel').textContent=history.session.role==='work'?'· Работа':'· Обучение';
@@ -1168,7 +1215,7 @@ async function selectConversation(sid, create=false){
     openChatStream(sid);
   }catch(e){if(request===chatRequest)alertErr(e);}
 }
-function loadChat(){selectConversation(null);}
+function loadChat(){workspace.enter().catch(alertErr);}
 function newChatSession(){selectConversation(null,true);}
 let sendingChat=false;
 async function sendChat(){
