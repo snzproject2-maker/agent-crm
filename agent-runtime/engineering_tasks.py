@@ -1,9 +1,6 @@
 """Исполнение инженерной карточки по её типу, без вызова языковой модели."""
 import asyncio
-import csv
 import hashlib
-import io
-import json
 from pathlib import Path
 import tempfile
 
@@ -13,37 +10,8 @@ MAX_BYTES = 20 * 1024 * 1024
 
 
 async def drawing_report(root, source, layer):
-    stream = io.BytesIO()
-    out = io.TextIOWrapper(stream, encoding="utf-8-sig", newline="")
-    writer = csv.writer(out)
-    writer.writerow(["handle", "layer", "type", "units", "geometry_json"])
-    offset = matches = 0
-    dxf = source.suffix == ".dxf"
-    while True:
-        args = dict(file=source.name, offset=offset, count=50)
-        if dxf:
-            args["layer"] = layer
-        page = await invoke(root, "autocad_dxf" if dxf else "autocad_dwg", args)
-        rows = page["rows"]
-        for row in rows:
-            if layer and row["layer"] != layer:
-                continue
-            fields = [str(row[key]) for key in ("handle", "layer", "type")]
-            # Quoting alone does not prevent spreadsheet formula evaluation.
-            fields = ["'" + s if s.lstrip().startswith(("=", "+", "-", "@")) or
-                      s.startswith(("\t", "\r", "\n")) else s for s in fields]
-            geometry = {k: v for k, v in row.items() if k not in ("handle", "layer", "type")}
-            writer.writerow([*fields, page["units"], json.dumps(geometry, ensure_ascii=False)])
-            matches += 1
-        out.flush()
-        if stream.tell() > MAX_BYTES:
-            raise ValueError("Таблица больше 20 МиБ. Укажите слой чертежа.")
-        offset += len(rows)
-        if dxf and page["next_offset"] is None or not dxf and offset >= page["total"]:
-            break
-        if not rows:
-            raise ValueError("Не удалось прочитать следующую страницу чертежа")
-    return "objects.csv", stream.getvalue(), f"Прочитано объектов: {matches}."
+    result = await invoke(root, "autocad_export_objects", {"file": source.name, "layer": layer})
+    return "objects.csv", (Path(root) / "objects.csv").read_bytes(), f"Прочитано объектов: {result['rows']}."
 
 
 async def calculate(root, source):

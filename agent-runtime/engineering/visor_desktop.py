@@ -70,15 +70,16 @@ class Desktop:
         self.display.sync()
         time.sleep(.35)
 
-    def key(self, name, ctrl=False):
+    def key(self, name, ctrl=False, alt=False):
         self.focus()
         key = self.display.keysym_to_keycode(XK.string_to_keysym(name))
-        if ctrl:
-            xtest.fake_input(self.display, X.KeyPress, 37)
+        modifier = self.display.keysym_to_keycode(XK.string_to_keysym("Alt_L" if alt else "Control_L"))
+        if ctrl or alt:
+            xtest.fake_input(self.display, X.KeyPress, modifier)
         for kind in (X.KeyPress, X.KeyRelease):
             xtest.fake_input(self.display, kind, key)
-        if ctrl:
-            xtest.fake_input(self.display, X.KeyRelease, 37)
+        if ctrl or alt:
+            xtest.fake_input(self.display, X.KeyRelease, modifier)
         self.display.sync()
 
     def path(self, value):
@@ -112,10 +113,16 @@ def calculate(folder):
     ui.click(262, 20)
     ui.expect((1, 48, 42, 66), "Выполнить|расч[её]т", lines=True)
     ui.click(20, 39)
-    ui.expect(TITLE, model, timeout=160)
-    time.sleep(1)
-    ui.click(297, 20)
-    ui.expect((749, 47, 788, 67), "Докумен", lines=True)
+    # The model title can return while the solver still ignores ribbon clicks.
+    deadline = time.monotonic() + 160
+    while time.monotonic() < deadline:
+        if model in ui.read(TITLE):
+            ui.click(297, 20)
+            if "докумен" in ui.read((749, 47, 788, 67), lines=True).lower():
+                break
+        time.sleep(1)
+    else:
+        raise RuntimeError("ВИЗОР не открыл вкладку анализа после расчёта")
     ui.click(770, 59)
     ui.expect((759, 67, 910, 88), "Стандартн", lines=True)
     ui.click(810, 76)
@@ -143,7 +150,14 @@ def calculate(folder):
         ui.key("Escape")
         time.sleep(.3)
     ui.expect((1, 0, 330, 12), model + ".*Перемещ")
-    ui.click(1036, 6)
+    # Windows may reopen the exported sheet in a second viewer.
+    for _ in range(3):
+        if not re.search(model + ".*Перемещ", ui.read((1, 0, 330, 12)), re.I):
+            break
+        ui.key("F4", alt=True)
+        time.sleep(.8)
+    if model in ui.read(TITLE) and not re.search("Таблиц", ui.read((0, 78, 70, 95)), re.I):
+        return
     ui.expect((0, 78, 70, 95), "Таблиц")
     ui.click(259, 383)
     ui.expect(TITLE, model)

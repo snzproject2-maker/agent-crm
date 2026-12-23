@@ -377,7 +377,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
     </select>
     <input id="ntDue" type="date">
     <div style="margin-top:10px;display:flex;gap:8px">
-      <button class="btn primary" onclick="createTask()">Создать</button>
+      <button class="btn primary" id="ntSubmit" onclick="createTask()">Создать</button>
       <button class="btn" onclick="closeModal('newTaskModal')">Отмена</button>
     </div>
   </div>
@@ -542,14 +542,14 @@ function cardHtml(t){
   if(t.operation){
     if(t.status==='review' && ME.role!=='student')acts.push(`<button class="btn sm green" onclick="move(${t.id},'done')">✓ принято</button>`);
   } else {
-  if(t.status==='queue'&&ME.role==='student')acts.push(`<button class="btn sm primary" onclick="move(${t.id},'in_progress')">→ в работу</button>`);
-  if(ME.role!=='student'){
-    if(t.status==='queue')acts.push(`<button class="btn sm" onclick="move(${t.id},'in_progress')">→</button>`);
-    if(t.status==='in_progress')acts.push(`<button class="btn sm" onclick="move(${t.id},'review')">→ проверка</button>`);
-    if(t.status==='review')acts.push(`<button class="btn sm green" onclick="move(${t.id},'done')">✓ готово</button><button class="btn sm red" onclick="move(${t.id},'in_progress')">↩ доработка</button>`);
-  } else {
-    if(t.status==='in_progress')acts.push(`<button class="btn sm primary" onclick="move(${t.id},'review')">→ на проверку</button>`);
-  }
+    if(t.status==='queue'&&ME.role==='student')acts.push(`<button class="btn sm primary" onclick="move(${t.id},'in_progress')">→ в работу</button>`);
+    if(ME.role!=='student'){
+      if(t.status==='queue')acts.push(`<button class="btn sm" onclick="move(${t.id},'in_progress')">→</button>`);
+      if(t.status==='in_progress')acts.push(`<button class="btn sm" onclick="move(${t.id},'review')">→ проверка</button>`);
+      if(t.status==='review')acts.push(`<button class="btn sm green" onclick="move(${t.id},'done')">✓ готово</button><button class="btn sm red" onclick="move(${t.id},'in_progress')">↩ доработка</button>`);
+    } else {
+      if(t.status==='in_progress')acts.push(`<button class="btn sm primary" onclick="move(${t.id},'review')">→ на проверку</button>`);
+    }
   }
   return `<div class="tcard"><div class="t" onclick="openTask(${t.id})">${t.title}</div>
     <div class="meta">${t.assignee_name} · ${t.due||'без срока'} · модуль ${t.module}</div>
@@ -621,7 +621,9 @@ function createTask(){
       if(!r.ok)throw new Error((await r.json()).error||'Ошибка загрузки');
     });
   }else submission=api('/tasks',{method:'POST',body:JSON.stringify(b)});
-  submission.then(()=>{closeModal('newTaskModal');loadBoard();}).catch(alertErr);
+  const submit=document.getElementById('ntSubmit');
+  submit.disabled=true;
+  submission.then(()=>{closeModal('newTaskModal');loadBoard();}).catch(alertErr).finally(()=>{submit.disabled=false;});
 }
 function loadCourse(){
   const sel=document.getElementById('courseStudent');

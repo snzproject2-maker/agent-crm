@@ -386,16 +386,15 @@ def api_tasks():
     u, err, code = require_role()
     if err:
         return err, code
+    sql = ("SELECT t.*, u.display assignee_name, "
+           "(j.task_id IS NOT NULL AND j.error IS NULL AND j.result IS NULL AND "
+           "(j.token IS NULL OR j.expires < CAST(strftime('%s','now') AS INTEGER))) AS claimable "
+           "FROM tasks t JOIN users u ON u.id=t.assignee_id LEFT JOIN engineering_jobs j ON t.id=j.task_id ")
+    args = ()
     if u["role"] == "student":
-        rows = q("SELECT t.*, u.display assignee_name, j.filename AS source_name, "
-                 "(j.error IS NULL AND j.result IS NULL AND (j.token IS NULL OR j.expires<strftime('%s','now')+0)) AS claimable "
-                 "FROM tasks t JOIN users u ON u.id=t.assignee_id LEFT JOIN engineering_jobs j ON t.id=j.task_id "
-                 "WHERE t.assignee_id=? ORDER BY t.due, t.id", (u["id"],))
-    else:
-        rows = q("SELECT t.*, u.display assignee_name, j.filename AS source_name, "
-                 "(j.error IS NULL AND j.result IS NULL AND (j.token IS NULL OR j.expires<strftime('%s','now')+0)) AS claimable "
-                 "FROM tasks t JOIN users u ON u.id=t.assignee_id LEFT JOIN engineering_jobs j ON t.id=j.task_id "
-                 "ORDER BY t.due, t.id")
+        sql += "WHERE t.assignee_id=? "
+        args = (u["id"],)
+    rows = q(sql + "ORDER BY t.due, t.id", args)
     return jsonify({"tasks": rows})
 
 

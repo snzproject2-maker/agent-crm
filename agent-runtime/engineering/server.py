@@ -4,6 +4,7 @@ import hashlib
 import os
 from itertools import islice
 import io
+import json
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
@@ -34,20 +35,66 @@ def autocad_dxf(file: str, offset: int = 0, count: int = 20, layer: str = "") ->
     page(offset, count)
     doc = ezdxf.readfile(asset(file, ".dxf"))
     entities = (e for e in doc.modelspace() if not layer or e.dxf.layer == layer)
-    rows = []
-    for e in islice(entities, offset, offset + count + 1):
-        row = dict(handle=e.dxf.handle, layer=e.dxf.layer, type=e.dxftype())
-        for k in ("start", "end", "center", "insert", "radius", "text", "name", "defpoint"):
-            if e.dxf.hasattr(k):
-                v = e.dxf.get(k)
-                row[k] = v if isinstance(v, (str, int, float)) else list(v)
-        if e.dxftype() == "LWPOLYLINE":
-            row.update(vertices=list(islice(e.get_points("xyb"), 100)), total_vertices=len(e),
-                       closed=e.closed, coordinates="OCS", elevation=e.dxf.elevation,
-                       extrusion=list(e.dxf.extrusion))
-        rows.append(row)
+    rows = [entity_record(e) for e in islice(entities, offset, offset + count + 1)]
     return dict(file=file, units=units.unit_name(doc.units), rows=rows[:count],
                 next_offset=offset+count if len(rows)>count else None)
+
+
+def entity_record(e):
+    row = dict(handle=e.dxf.handle, layer=e.dxf.layer, type=e.dxftype())
+    for k in ("start", "end", "center", "insert", "radius", "text", "name", "defpoint"):
+        if e.dxf.hasattr(k):
+            v = e.dxf.get(k)
+            row[k] = v if isinstance(v, (str, int, float)) else list(v)
+    if e.dxftype() == "LWPOLYLINE":
+        row.update(vertices=list(islice(e.get_points("xyb"), 100)), total_vertices=len(e),
+                   closed=e.closed, coordinates="OCS", elevation=e.dxf.elevation,
+                   extrusion=list(e.dxf.extrusion))
+    return row
+
+
+def report_rows(file, layer):
+    if file.lower().endswith(".dxf"):
+        import ezdxf
+        from ezdxf import units
+        doc = ezdxf.readfile(asset(file, ".dxf"))
+        unit = units.unit_name(doc.units)
+        for entity in doc.modelspace():
+            if not layer or entity.dxf.layer == layer:
+                yield entity_record(entity), unit
+    else:
+        offset = 0
+        while True:
+            page = autocad_dwg(file, offset=offset, count=50)
+            for row in page["rows"]:
+                if not layer or row["layer"] == layer:
+                    yield row, page["units"]
+            offset += len(page["rows"])
+            if offset >= page["total"]:
+                break
+            if not page["rows"]:
+                raise ValueError("Не удалось прочитать следующую страницу DWG")
+
+
+@server.tool()
+def autocad_export_objects(file: str, layer: str = "") -> dict:
+    """Сохранить таблицу объектов DXF/DWG в каталог текущей задачи."""
+    path = ROOT / "objects.csv"
+    count = 0
+    with path.open("x", newline="", encoding="utf-8-sig") as out:
+        writer = csv.writer(out)
+        writer.writerow(["handle", "layer", "type", "units", "geometry_json"])
+        for row, units in report_rows(file, layer):
+            fields = [str(row[key]) for key in ("handle", "layer", "type")]
+            # Prevent cell formulas when the CSV is opened in a spreadsheet.
+            fields = ["'" + value if value.lstrip().startswith(("=", "+", "-", "@")) or
+                      value.startswith(("\t", "\r", "\n")) else value for value in fields]
+            geometry = {k: v for k, v in row.items() if k not in ("handle", "layer", "type")}
+            writer.writerow([*fields, units, json.dumps(geometry, ensure_ascii=False)])
+            count += 1
+            if out.tell() > 20 * 1024 * 1024:
+                raise ValueError("Таблица больше 20 МиБ. Укажите слой чертежа.")
+    return {"rows": count}
 
 
 @server.tool()
