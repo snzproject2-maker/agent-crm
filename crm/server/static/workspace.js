@@ -2,10 +2,12 @@
 const workspace = (() => {
   const $ = id => document.getElementById(id);
   const sections = ['ГИП','ЭП','ГП','АР','КЖ','КМ','ТХ','ОВ','ДУ','ВК','ЭО','ЭМ','ПС','СС','АГПТ','ВН','ЭН','НВК','ТС','ОПЗ','ПОС','МОПБ','РООС','Расчёты','Смета'];
+  const linked=new Map();
   let pid=null, files=[], reviews=[], tasks=[], stages=[], tabs=[], current=null, blob=null, generation=0, projectRequest=0, zoom=1;
   const personalKey = ()=>'project-space:'+ME.id;
   const list = id => $(id).replaceChildren();
-  const currentFile=()=>files.find(f=>f.id===current);
+  const findFile=id=>files.find(f=>f.id===id)||linked.get(id);
+  const currentFile=()=>findFile(current);
   const setStatus=text=>{$('wsStatus').textContent=text;};
   const error=e=>setStatus(e.message || String(e));
   const button=(name,fn,cls='')=>{
@@ -28,6 +30,9 @@ const workspace = (() => {
     for(const [key,value] of Object.entries({explorer:17,inspector:32,history:42})){
       shell.style.setProperty('--'+key,(prefs[key]||value)+'%');
     }
+    $('app').classList.toggle('ws-hide-nav',prefs.navigation===false);
+    $('wsGrid').classList.toggle('no-right',prefs.right===false);
+    $('wsNavToggle').checked=prefs.navigation!==false;$('wsRightToggle').checked=prefs.right!==false;
     $('wsGrid').classList.toggle('no-files',prefs.files===false);
     $('wsRight').classList.toggle('no-history',prefs.historyOpen===false);
     $('wsFilesToggle').checked=prefs.files!==false;$('wsHistoryToggle').checked=prefs.historyOpen!==false;
@@ -96,18 +101,28 @@ const workspace = (() => {
     $('chatInput').value='';$('draftPanel').hidden=true;renderChatAttach();
   }
   function leave(){projectRequest++;clearChat();clearPreview();pid=null;files=[];reviews=[];tasks=[];stages=[];tabs=[];current=null;}
+  function saveTabs(){
+    if(!pid || !ME)return;
+    sessionStorage.setItem(personalKey()+':tabs:'+pid,JSON.stringify({tabs:tabs.filter(Number.isInteger),current}));
+  }
   async function enter(preferred){
-    leave();layout();
+    saveTabs();leave();linked.clear();layout();
     const ticket=projectRequest;
     const projects=(await (await request('')).json()).projects;
     if(ticket!==projectRequest)return;
     const select=$('wsProjects');
     select.replaceChildren(new Option('Личное пространство',''),...projects.map(p=>new Option(p.name,p.id)));
-    let wanted=preferred===undefined?stored().pid:preferred;
+    let wanted=preferred===undefined?(Object.hasOwn(stored(),'pid')?stored().pid:projects[0]?.id):preferred;
     pid=projects.find(p=>p.id===Number(wanted))?.id || null;
     select.value=pid||'';remember({pid});
     render();setStatus(pid?'Проект · '+select.selectedOptions[0].text:'Личное пространство');
     await Promise.all([refresh(),selectConversation(null)]);
+    if(ticket!==projectRequest||!pid)return;
+    let previous={};try{previous=JSON.parse(sessionStorage.getItem(personalKey()+':tabs:'+pid)||'{}');}catch{}
+    tabs=(previous.tabs||[]).filter(id=>files.some(f=>f.id===id));
+    const id=tabs.includes(previous.current)?previous.current:tabs.at(-1);
+    if(id||files.length)await openFile(id||files[0].id);
+
   }
   async function refresh(selectId){
     if(!pid)return;
@@ -166,12 +181,12 @@ const workspace = (() => {
   function renderTabs(){
     const el=$('wsTabs');el.replaceChildren();
     for(const id of tabs){
-      const f=files.find(f=>f.id===id);if(!f)continue;
+      const f=findFile(id);if(!f)continue;
       const tab=document.createElement('div');tab.className='ws-tab'+(id===current?' active':'');
-      tab.append(button(f.name+' · v'+f.revision,()=>openFile(id)),button('×',async()=>{
+      tab.append(button(f.name+(f.revision?' · v'+f.revision:''),()=>openFile(id)),button('×',async()=>{
         tabs=tabs.filter(t=>t!==id);
         if(current===id){current=null;if(tabs.length)await openFile(tabs.at(-1));}
-        render();
+        saveTabs();render();
       }));el.append(tab);
     }
   }
@@ -187,19 +202,21 @@ const workspace = (() => {
     });
   }
   async function openFile(id){
-    const f=files.find(f=>f.id===id);if(!f)return;
-    current=id;if(!tabs.includes(id))tabs.push(id);clearPreview();render();
+    const f=findFile(id);if(!f)return;
+    current=id;if(!tabs.includes(id))tabs.push(id);saveTabs();clearPreview();render();
     const ticket=generation, url='/'+pid+'/files/'+id;
-    $('wsOriginal').hidden=false;$('wsOriginal').href='/api/projects'+url+'/original';
-    $('wsMeta').textContent=[f.section,f.block,f.floor,'v'+f.revision].filter(Boolean).join(' / ');
-    $('wsActions').hidden=false;$('wsTask').hidden=ME.role==='student'||!(/\.(lir|dwg|dxf)$/i.test(f.name));
+    $('wsOriginal').hidden=false;$('wsOriginal').href=f.url||'/api/projects'+url+'/original';
+    $('wsMeta').textContent=[f.section,f.block,f.floor,f.revision?'v'+f.revision:''].filter(Boolean).join(' / ');
+    $('wsActions').hidden=!!f.url;$('wsTask').hidden=ME.role==='student'||!(/\.(lir|dwg|dxf)$/i.test(f.name));
     note($('wsViewer'),'Подготовка документа…');
     try{
-      const r=await request(url+'/preview'), content=await r.blob();
+      const r=f.url?await fetch(f.url+'?preview=1'):await request(url+'/preview');
+      if(!r.ok)throw Error((await r.json()).error||'Ошибка просмотра');
+      const content=await r.blob();
       if(ticket!==generation)return;
-      blob=URL.createObjectURL(content);const image=content.type==='image/svg+xml';
+      blob=URL.createObjectURL(content);const image=content.type.split(';')[0]==='image/svg+xml';
       const el=document.createElement(image?'img':'iframe');el.title=f.name;
-      el.src=blob+(image?'':'#view=FitH');$('wsViewer').replaceChildren(el);
+      el.src=blob+(image?'':'#navpanes=0&view=FitH');$('wsViewer').replaceChildren(el);
       $('wsZoomIn').hidden=$('wsZoomOut').hidden=!image;zoom=1;
     }catch(e){if(ticket===generation){list('wsViewer');note($('wsViewer'),e.message);}}
   }
@@ -247,10 +264,28 @@ const workspace = (() => {
   bind('wsRefresh',()=>refresh());bind('wsTask',task);bind('wsZoomIn',()=>scale(1.4));bind('wsZoomOut',()=>scale(1/1.4));
   bind('wsToChat',async()=>{chatFiles.push(await currentSource());renderChatAttach();$('chatInput').focus();});
   $('wsProjects').onchange=e=>enter(e.target.value).catch(error);
+  $('wsNavToggle').onchange=e=>{remember({navigation:e.target.checked});layout();};
+  $('wsRightToggle').onchange=e=>{remember({right:e.target.checked});layout();};
   $('wsFilesToggle').onchange=e=>{remember({files:e.target.checked});layout();};
   $('wsHistoryToggle').onchange=e=>{remember({historyOpen:e.target.checked});layout();};
-  bind('wsReset',()=>{remember({explorer:17,inspector:32,history:42,files:true,historyOpen:true});layout();});
+  bind('wsReset',()=>{remember({explorer:17,inspector:32,history:42,files:true,historyOpen:true,navigation:true,right:true});layout();});
   grip('wsLeftGrip','explorer','wsGrid','x',false,10,28);grip('wsRightGrip','inspector','wsGrid','x',true,22,48);
   grip('wsBottomGrip','history','wsRight','y',false,18,75);
-  return {enter,leave,conversations,get projectId(){return pid;}};
+  function fileLink(name,url){
+    const supported=/\.(pdf|docx?|dwg|dxf|xlsx)$/i.test(name);
+    return `<a href="${escHtml(url)}" ${supported?'data-workspace-file="'+escHtml(name)+'"':''}>${escHtml(name)}</a>`;
+  }
+  document.addEventListener('click',async e=>{
+    const link=e.target.closest('a[data-workspace-file]');
+    if(!link||e.ctrlKey||e.metaKey)return;
+    e.preventDefault();
+    try{
+      const url=link.getAttribute('href'),name=link.dataset.workspaceFile;
+      closeModal('taskModal');
+      if($('scr-chat').classList.contains('hidden'))await show('chat');
+      linked.set(url,{id:url,url,name,section:'Вложение'});await openFile(url);
+    }catch(ex){error(ex);}
+  });
+  function suspend(){projectRequest++;generation++;saveTabs();}
+  return {enter,leave,suspend,conversations,fileLink,get projectId(){return pid;}};
 })();

@@ -23,6 +23,21 @@ CREATE TABLE IF NOT EXISTS project_reviews(
 """
 
 
+def inline_preview(data, mime):
+    response = send_file(io.BytesIO(data), mimetype=mime)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'"
+    return response
+
+
+def preview_attachment(name, original):
+    try:
+        data, mime = preview(name, original)
+    except PreviewError as exc:
+        return jsonify(error=str(exc)), 422
+    return inline_preview(data, mime)
+
+
 def register(app, db, lock, q, q1, require_role, now):
     prefix = "/api/projects"
 
@@ -128,10 +143,7 @@ def register(app, db, lock, q, q1, require_role, now):
                 return jsonify(error=str(exc)), 422
             if Path(meta["name"]).suffix.lower() != ".pdf":
                 q("UPDATE project_files SET preview=?,mime=? WHERE id=?", (data,mime,fid))
-        response = send_file(io.BytesIO(data), mimetype=mime)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'"
-        return response
+        return inline_preview(data, mime)
 
     @app.post(prefix + "/<int:pid>/reviews")
     def add_review(pid):

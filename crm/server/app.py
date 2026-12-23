@@ -562,6 +562,8 @@ def engineering_file(tid, kind):
     if not row or row["data"] is None:
         return jsonify(error="Файл не найден"), 404
     name = row["filename"] if kind == "source" else ENGINEERING_RESULTS[row["operation"]]
+    if request.args.get("preview") == "1":
+        return project_space.preview_attachment(name, row["data"])
     return send_file(io.BytesIO(row["data"]), download_name=name, as_attachment=True)
 
 
@@ -2442,6 +2444,9 @@ def api_chat_attachment(aid):
     path = os.path.join(CHAT_UPLOAD_DIR, a["stored_name"])
     if not os.path.isfile(path):
         return jsonify({"error": "файл не найден на диске"}), 404
+    if request.args.get("preview") == "1":
+        with open(path, "rb") as stream:
+            return project_space.preview_attachment(a["filename"], stream.read())
     inline = (a["kind"] == "image" and request.args.get("dl") != "1")
     return send_file(path, mimetype=a["mime"] or None, as_attachment=not inline,
                      download_name=a["filename"], max_age=0)

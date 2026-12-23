@@ -131,6 +131,8 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
         <select id="wsProjects" aria-label="Проект"></select>
         <button class="btn sm" id="wsNewProject">＋ Проект</button>
         <details class="ws-settings"><summary>Панели</summary><div>
+          <label><input id="wsNavToggle" type="checkbox" checked> Навигация CRM</label>
+          <label><input id="wsRightToggle" type="checkbox" checked> Правая панель</label>
           <label><input id="wsFilesToggle" type="checkbox" checked> Файлы</label>
           <label><input id="wsHistoryToggle" type="checkbox" checked> История</label>
           <button class="btn sm" id="wsReset">Исходные размеры</button>
@@ -489,16 +491,18 @@ function updateQBadge(n){
   b.textContent=n;
 }
 function show(name){
+  if(name!=='chat')workspace.suspend();
   ++chatRequest;
   document.querySelectorAll('.side a').forEach(a=>a.classList.toggle('active',a.dataset.s===name));
   document.querySelectorAll('main section').forEach(s=>s.classList.add('hidden'));
   document.getElementById('scr-'+name).classList.remove('hidden');
   if(chatES){chatES.close();chatES=null;}
   if(healthTimer){clearInterval(healthTimer);healthTimer=null;}
-  ({dashboard:loadDashboard,board:loadBoard,chat:loadChat,course:loadCourse,help:loadHelp,knowledge:loadKnowledge,questions:loadQuestions,users:loadUsers,settings:loadSettings,health:loadHealth}[name])();
+  const loaded=({dashboard:loadDashboard,board:loadBoard,chat:loadChat,course:loadCourse,help:loadHelp,knowledge:loadKnowledge,questions:loadQuestions,users:loadUsers,settings:loadSettings,health:loadHealth}[name])();
   if(name==='health' && (document.getElementById('healthAuto')||{}).checked){
     healthTimer=setInterval(()=>{const s=document.getElementById('scr-health'); if(s && !s.classList.contains('hidden')) loadHealth();},15000);
   }
+  return loaded;
 }
 function healthAutoToggle(){
   if(healthTimer){clearInterval(healthTimer);healthTimer=null;}
@@ -596,7 +600,7 @@ function cardHtml(t){
       if(t.status==='in_progress')acts.push(`<button class="btn sm primary" onclick="move(${t.id},'review')">→ на проверку</button>`);
     }
   }
-  return `<div class="tcard"><div class="t" onclick="openTask(${t.id})">${t.title}</div>
+  return `<div class="tcard"><div class="t" onclick="openTask(${t.id})">${escHtml(t.title)}</div>
     <div class="meta">${t.assignee_name} · ${t.due||'без срока'} · модуль ${t.module}</div>
     <div class="acts">${acts.join('')}</div></div>`;
 }
@@ -609,10 +613,10 @@ function openTask(id){
   api('/tasks/'+id).then(j=>{
     const t=j.task;
     document.getElementById('taskBox').innerHTML=`
-      <h2>${t.title} <span class="pill amber">${STATUS[t.status]}</span></h2>
+      <h2>${escHtml(t.title)} <span class="pill amber">${STATUS[t.status]}</span></h2>
       <p style="margin:8px 0;color:var(--muted)">${t.assignee.display} · ${t.due||'без срока'} · модуль ${t.module}</p>
-      <p>${t.description||''}</p>
-      ${t.engineering?`<p>${t.operation==='lira'?'Расчёт ЛИРЫ':'Объекты AutoCAD'} · <a href="/api/tasks/${id}/file/source">${escHtml(t.engineering.filename)}</a></p>
+      <p>${escHtml(t.description)}</p>
+      ${t.engineering?`<p>${t.operation==='lira'?'Расчёт ЛИРЫ':'Объекты AutoCAD'} · ${workspace.fileLink(t.engineering.filename,"/api/tasks/"+id+"/file/source")}</p>
         ${t.engineering.ready?`<a href="/api/tasks/${id}/file/result">Скачать ${t.operation==='lira'?'таблицу перемещений XLSX':'таблицу объектов CSV'}</a>`:''}
         ${t.engineering.error && ME.role!=='student'?`<button class="btn" onclick="retryEngineering(${id})">Повторить операцию</button>`:''}`:''}
       <h3 style="margin:12px 0 6px">Комментарии</h3>
@@ -1011,6 +1015,7 @@ function saveRole(role){
   })}).then(()=>loadLlm()).catch(alertErr);
 }
 let HELP_PAGES=[], HELP_SLUG=null;
+let TT_ENABLED=false, TOOLTIPS=[], ttLastEl=null;
 function loadTooltips(){
   return api('/tooltips').then(j=>{
     TT_ENABLED=j.enabled; TOOLTIPS=j.tooltips||[];
@@ -1140,7 +1145,7 @@ function chatAttachHtml(atts){
     if(a.kind==='image')
       return `<div><a href="${url}" target="_blank"><img src="${url}" alt="${escHtml(a.filename)}" style="max-width:220px;max-height:150px;border-radius:6px;border:1px solid var(--border)"></a><br><a href="${url}" target="_blank" style="font-size:11px">${escHtml(a.filename)} (${kb})</a> ${meta}</div>`;
     const ico=a.kind==='cad'?'📐':(a.kind==='doc'?'📄':(a.kind==='text'?'📝':'📎'));
-    return `<div><a href="${url}" target="_blank">${ico} ${escHtml(a.filename)} <span style="color:var(--muted)">(${kb})</span></a> ${meta}</div>`;
+    return `<div>${ico} ${workspace.fileLink(a.filename,url)} <span style="color:var(--muted)">(${kb})</span> ${meta}</div>`;
   }).join('')+'</div>';
 }
 function chatBubble(m){
@@ -1215,7 +1220,7 @@ async function selectConversation(sid, create=false){
     openChatStream(sid);
   }catch(e){if(request===chatRequest)alertErr(e);}
 }
-function loadChat(){workspace.enter().catch(alertErr);}
+function loadChat(){return workspace.enter().catch(alertErr);}
 function newChatSession(){selectConversation(null,true);}
 let sendingChat=false;
 async function sendChat(){

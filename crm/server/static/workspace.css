@@ -26,3 +26,7 @@
 #scr-chat [hidden]{display:none!important}
 @media(max-width:1000px){.app:has(#scr-chat:not(.hidden)){grid-template-columns:148px minmax(0,1fr)}}
 @media(max-width:740px){.app:has(#scr-chat:not(.hidden)){display:block}.main:has(#scr-chat:not(.hidden)){padding:4px}#scr-chat{height:auto;min-height:95dvh}.ws-head{flex-wrap:wrap;padding:8px}.ws-head select{max-width:40%}#wsGrid,#wsGrid.no-files{display:flex;flex-direction:column}#wsExplorer{max-height:18vh}.no-files #wsExplorer,.ws-grip{display:none}#wsCenter{height:55vh}#wsRight,#wsRight.no-history{display:flex;flex-direction:column}#wsHistory{max-height:24vh}.no-history #wsHistory{display:none}#wsDialog{height:45vh}}
+.app.ws-hide-nav:has(#scr-chat:not(.hidden)){grid-template-columns:minmax(0,1fr)}
+.ws-hide-nav:has(#scr-chat:not(.hidden))>.side,.no-right #wsRight,.no-right #wsRightGrip{display:none}
+#wsGrid.no-right{grid-template-columns:minmax(0,var(--explorer)) 5px minmax(0,1fr)}
+#wsGrid.no-right.no-files{grid-template-columns:0 0 minmax(0,1fr)}

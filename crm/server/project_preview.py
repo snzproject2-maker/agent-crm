@@ -1,7 +1,6 @@
 """Создание локальной копии для просмотра, оригинал всегда сохраняется отдельно."""
 from pathlib import Path
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -59,6 +58,6 @@ if __name__ == "__main__":
     source = Path(sys.argv[1])
     doc = ezdxf.readfile(source)
     target = svg.SVGBackend()
-    config = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.BLACK)
+    config = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.COLOR)
     Frontend(RenderContext(doc), target, config=config).draw_layout(doc.modelspace())
-    source.with_suffix(".svg").write_text(target.get_string(layout.Page(0, 0)), encoding="utf-8")
+    source.with_suffix(".svg").write_text(target.get_string(layout.Page(0, 0, max_width=420, max_height=420)), encoding="utf-8")
