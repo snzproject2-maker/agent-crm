@@ -1,0 +1,10 @@
+[Unit]
+Description=Second Brain CRM
+[Service]
+EnvironmentFile=%h/.config/second-brain/server.env
+ExecStart=/bin/sh -c 'exec "$$CRM_PYTHON" "$$CRM_CODE/crm/server/app.py"'
+UMask=0077
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=default.target

@@ -52,6 +52,9 @@ def log_agent_event(
         parts.append("payload=" + json.dumps(payload, ensure_ascii=False)[:1500])
     body = " ".join(parts)
 
+    if _REMOTE is not None:
+        _REMOTE(body)
+        return
     db_file = Path(db_path)
     if db_file.exists():
         con = sqlite3.connect(str(db_file), timeout=10)
@@ -67,9 +70,6 @@ def log_agent_event(
             con.commit()
         finally:
             con.close()
-        return
-    if _REMOTE is not None:
-        _REMOTE(body)
         return
     raise RuntimeError("audit: нет локальной БД CRM и не настроен remote-приёмник")
 

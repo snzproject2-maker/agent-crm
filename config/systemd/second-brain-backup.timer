@@ -1,0 +1,7 @@
+[Unit]
+Description=Daily Second Brain CRM snapshot
+[Timer]
+OnCalendar=daily
+Persistent=true
+[Install]
+WantedBy=timers.target

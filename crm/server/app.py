@@ -30,9 +30,12 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(SERVER_DIR, "crm.db")
-SECRET_PATH = os.path.join(SERVER_DIR, "secret.key")
-BOARD_PATH = os.path.join(BASE, "crm", "board.md")
+DATA_DIR = os.path.abspath(os.path.expanduser(os.environ.get("CRM_DATA_DIR") or SERVER_DIR))
+os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+DB_PATH = os.path.join(DATA_DIR, "crm.db")
+SECRET_PATH = os.path.join(DATA_DIR, "secret.key")
+BOARD_PATH = (os.path.join(DATA_DIR, "board.md") if os.environ.get("CRM_DATA_DIR")
+              else os.path.join(BASE, "crm", "board.md"))
 # --- векторный слой (этап 3.6): индекс — отдельный файл agent-brain/index.db ----
 KB_ROOT = os.path.join(BASE, "knowledge")
 KB_INDEX_DB = os.path.join(BASE, "agent-brain", "index.db")
@@ -42,7 +45,7 @@ RUNTIME_DIR = os.path.join(BASE, "agent-runtime")
 # тесты подменяют на временный конфиг, чтобы не трогать боевой индекс)
 KB_INDEXER_CONFIG = None
 # --- чат: вложения пользователя (txt/doc/AutoCAD/картинки) ---------------------
-CHAT_UPLOAD_DIR = os.path.join(SERVER_DIR, "uploads", "chat")
+CHAT_UPLOAD_DIR = os.path.join(DATA_DIR, "uploads", "chat")
 CHAT_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
 CHAT_EXTRACT_MAX_CHARS = 200_000   # полный извлечённый текст (защита от гигантских файлов)
 CHAT_PREVIEW_CHARS = 8000          # краткий preview для истории/UI
@@ -1197,7 +1200,7 @@ def run_automation():
         try:
             with open(BOARD_PATH, encoding="utf-8") as f:
                 h = hashlib.md5(f.read().encode()).hexdigest()
-            hash_file = os.path.join(SERVER_DIR, ".board_sync_hash")
+            hash_file = os.path.join(DATA_DIR, ".board_sync_hash")
             old = open(hash_file).read() if os.path.exists(hash_file) else ""
             if h != old:
                 ok, msg = gitea_push_board(s)
@@ -3455,4 +3458,4 @@ if __name__ == "__main__":
     seed_llm()
     export_board()
     threading.Thread(target=scheduler_loop, daemon=True).start()
-    app.run(host="0.0.0.0", port=8090, threaded=True)
+    app.run(host=os.environ.get("CRM_BIND", "0.0.0.0"), port=int(os.environ.get("CRM_PORT", 8090)), threaded=True)

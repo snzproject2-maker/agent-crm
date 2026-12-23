@@ -1,0 +1,7 @@
+[Unit]
+Description=Second Brain CRM SQLite snapshot
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/second-brain/server.env
+ExecStart=/bin/sh -c 'exec "$$CRM_PYTHON" "$$CRM_CODE/scripts/crm_snapshot.py" backup "$$CRM_DATA_DIR" "$$CRM_BACKUP_DIR"'
+UMask=0077

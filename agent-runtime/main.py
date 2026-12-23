@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import json
 import os
-import sqlite3
 import subprocess
 import time
 from datetime import date, datetime
@@ -63,6 +63,8 @@ class CrmClient:
                         json={"username": username, "password": password}, timeout=15)
         if r.status_code != 200:
             raise RuntimeError(f"CRM login failed: {r.status_code} {r.text[:200]}")
+
+        self.user_id = r.json()["user"]["id"]
 
     def pending(self, mode: str) -> list[dict]:
         r = self.s.get(self.base + "/api/chat/pending", params={"mode": mode}, timeout=15)
@@ -157,11 +159,16 @@ class State:
         return {"date": today, "cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0}
 
     def add_usage(self, tokens_in: int, tokens_out: int, cost_usd: float) -> None:
-        u = self.load_usage()
-        u["tokens_in"] = int(u.get("tokens_in", 0)) + int(tokens_in)
-        u["tokens_out"] = int(u.get("tokens_out", 0)) + int(tokens_out)
-        u["cost_usd"] = round(float(u.get("cost_usd", 0.0)) + float(cost_usd), 8)
-        self.usage_path.write_text(json.dumps(u, ensure_ascii=False), encoding="utf-8")
+        # Both the chat and task services charge the same daily account.
+        with (self.dir / "usage.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            u = self.load_usage()
+            u["tokens_in"] = int(u.get("tokens_in", 0)) + int(tokens_in)
+            u["tokens_out"] = int(u.get("tokens_out", 0)) + int(tokens_out)
+            u["cost_usd"] = round(float(u.get("cost_usd", 0.0)) + float(cost_usd), 8)
+            pending = self.dir / "usage.tmp"
+            pending.write_text(json.dumps(u, ensure_ascii=False, indent=2), encoding="utf-8")
+            pending.replace(self.usage_path)
 
 
 # --- исполнение инструментов -------------------------------------------------------
@@ -317,28 +324,8 @@ _LLM_CFG: dict = {"roles": {}, "providers": []}
 
 
 def refresh_llm_cfg(cfg: dict, crm: CrmClient) -> None:
-    """Роли и провайдеры LLM: локальная БД CRM (Kali) или API CRM (ноутбук)."""
+    """Сервисный клиент получает маршруты у того сервера, на котором он авторизован."""
     global _LLM_CFG
-    db = cfg["crm"]["db_path"]
-    if os.path.exists(db):
-        try:
-            con = sqlite3.connect(db, timeout=5)
-            roles = {r: m for r, m in con.execute("SELECT role, model FROM llm_roles")}
-            provs = []
-            for name, prov, base, en, mj, env in con.execute(
-                    "SELECT name, provider, base_url, enabled, models_json, env_key "
-                    "FROM llm_providers"):
-                try:
-                    models = json.loads(mj or "[]")
-                except Exception:
-                    models = []
-                provs.append({"name": name, "provider": prov, "base_url": base,
-                              "enabled": bool(en), "models": models, "env_key": env})
-            con.close()
-            _LLM_CFG = {"roles": roles, "providers": provs}
-            return
-        except sqlite3.Error:
-            pass
     try:
         remote = crm.llm_config()
         _LLM_CFG = {"roles": remote.get("roles", {}),
@@ -736,6 +723,8 @@ def execute_task(cfg: dict, crm: CrmClient, llm: LLMClient, state: State,
     limits = cfg["limits"]
     assigned = cfg.get("execution", {}).get("assigned_status", "queue")
     tasks = crm.tasks()
+    if os.environ.get("CRM_ASSIGNED_ONLY") == "1":
+        tasks = [t for t in tasks if t.get("assignee_id") == crm.user_id]
     candidates = [t for t in tasks if t.get("operation") and t.get("claimable")
                   and t["status"] in ("queue", "in_progress")]
     if candidates:
@@ -866,7 +855,7 @@ def main() -> None:
     refresh_llm_cfg(cfg, crm)
     llm = LLMClient(pricing=cfg.get("pricing_usd_per_1m", {}),
                     mock=(args.mock or args.dry_run))
-    state = State(cfg["runtime"]["state_dir"])
+    state = State(os.environ.get("CRM_WORKER_STATE") or cfg["runtime"]["state_dir"])
     interval = args.interval or int(cfg["runtime"].get("poll_interval_sec", 3))
 
     if args.tasks:

@@ -1,0 +1,12 @@
+[Unit]
+Description=Second Brain CRM worker (%i)
+After=network-online.target
+[Service]
+EnvironmentFile=-%h/.agent-runtime.env
+EnvironmentFile=%h/.config/second-brain/worker.env
+ExecStart=/bin/sh -c 'case "$$1" in chat) exec "$$CRM_PYTHON" "$$CRM_CODE/agent-runtime/main.py";; tasks) exec "$$CRM_PYTHON" "$$CRM_CODE/agent-runtime/main.py" --tasks;; *) exit 2;; esac' worker %i
+Restart=on-failure
+RestartSec=5
+UMask=0077
+[Install]
+WantedBy=default.target
