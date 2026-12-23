@@ -6,6 +6,7 @@ import tempfile
 
 from engineering_client import invoke
 from revision_audit import audit
+import remarks_check
 
 MAX_BYTES = 20 * 1024 * 1024
 
@@ -51,7 +52,9 @@ def execute(crm, task):
         with tempfile.TemporaryDirectory(prefix="crm-task-") as root:
             path = Path(root) / ("source" + Path(job["filename"]).suffix.lower())
             path.write_bytes(response.content)
-            if task["operation"] == "revisions":
+            if task["operation"] == "remarks":
+                name, data, fields["summary"] = remarks_check.audit(Path(root), path)
+            elif task["operation"] == "revisions":
                 name, data, fields["summary"] = audit(Path(root), path)
             else:
                 action = (calculate(root, path) if task["operation"] == "lira"

@@ -409,7 +409,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
     <textarea id="ntDesc" placeholder="Описание" rows="3" style="width:100%;margin-bottom:8px"></textarea>
     <label>Тип задачи <select id="ntOperation" onchange="taskOperationChanged()">
       <option value="">Обычная задача</option><option value="check">Сверка по решению архитектора</option><option value="lira">ЛИРА · расчёт готовой модели</option>
-      <option value="revisions">КМ и АПС · проверка редакций</option><option value="cad">AutoCAD · таблица объектов чертежа</option></select></label>
+      <option value="remarks">Контроль замечаний по листам</option><option value="revisions">КМ и АПС · проверка редакций</option><option value="cad">AutoCAD · таблица объектов чертежа</option></select></label>
     <div id="reviewInputs" hidden>
       <label>Условия сверки для агента. Одна строка на показатель, поля через |.
         <textarea id="ntSpec" rows="5" style="width:100%" placeholder="Участок, м² | 8560 | Решение № 3&#10;Изменение площади, м² | 8560 | 8686 | ЭП.pdf стр. 2 | ГП.pdf стр. 3"></textarea>
@@ -418,7 +418,7 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
     </div>
     <div id="engineeringInputs" hidden>
       <label>Исходный файл до 20 МиБ <input type="file" id="ntSource" onchange="this.removeAttribute('data-version')"></label>
-      <small id="revisionHint" hidden>ZIP с «Реестр файлов.csv» и исходными PDF в папках Материалы/КМ и Материалы/АПС.</small>
+      <small id="remarksHint" hidden>ZIP с исходным DOC замечаний, PDF альбомов и картой «Проверка.json».</small><small id="revisionHint" hidden>ZIP с «Реестр файлов.csv» и исходными PDF в папках Материалы/КМ и Материалы/АПС.</small>
       <input id="ntLayer" placeholder="Слой чертежа (все, если пусто)">
     </div>
     <select id="ntStudent" style="margin-right:8px"></select>
@@ -624,8 +624,8 @@ function openTask(id){
       <h2>${escHtml(t.title)} <span class="pill amber">${STATUS[t.status]}</span></h2>
       <p style="margin:8px 0;color:var(--muted)">${t.assignee.display} · ${t.due||'без срока'} · модуль ${t.module}</p>
       <p>${escHtml(t.description)}</p>
-      ${t.engineering?`<p>${t.operation==='revisions'?'Проверка редакций КМ и АПС':t.operation==='lira'?'Расчёт ЛИРЫ':'Объекты AutoCAD'} · ${workspace.fileLink(t.engineering.filename,"/api/tasks/"+id+"/file/source")}</p>
-        ${t.engineering.ready?`<a href="/api/tasks/${id}/file/result">Скачать ${t.operation==='revisions'?'ведомость, запрос ГИП и первые листы (ZIP)':t.operation==='lira'?'таблицу перемещений XLSX':'таблицу объектов CSV'}</a>`:''}
+      ${t.engineering?`<p>${t.operation==='remarks'?'Контроль замечаний':t.operation==='revisions'?'Проверка редакций КМ и АПС':t.operation==='lira'?'Расчёт ЛИРЫ':'Объекты AutoCAD'} · ${workspace.fileLink(t.engineering.filename,"/api/tasks/"+id+"/file/source")}</p>
+        ${t.engineering.ready?`<a href="/api/tasks/${id}/file/result">Скачать ${t.operation==='remarks'?'ведомость замечаний и листы (ZIP)':t.operation==='revisions'?'ведомость, запрос ГИП и первые листы (ZIP)':t.operation==='lira'?'таблицу перемещений XLSX':'таблицу объектов CSV'}</a>`:''}
         ${t.engineering.error && ME.role!=='student'?`<button class="btn" onclick="retryEngineering(${id})">Повторить операцию</button>`:''}`:''}
       ${t.review_spec?`<h3>Условия сверки</h3><pre style="white-space:pre-wrap">${escHtml(t.review_spec)}</pre>
         ${t.review_report?`<h3>Проверенная ведомость</h3><pre style="white-space:pre-wrap">${escHtml(t.review_report)}</pre>`:''}
@@ -665,12 +665,13 @@ function openNewTask(){
 }
 function taskOperationChanged(){
   const op=document.getElementById('ntOperation').value;
-  document.getElementById('engineeringInputs').hidden=!['cad','lira','revisions'].includes(op);
+  document.getElementById('engineeringInputs').hidden=!['cad','lira','revisions','remarks'].includes(op);
   document.getElementById('reviewInputs').hidden=op!=='check';
+  document.getElementById('remarksHint').hidden=op!=='remarks';
   document.getElementById('revisionHint').hidden=op!=='revisions';
   document.getElementById('ntStudent').hidden=!!op;
   document.getElementById('ntLayer').hidden=op!=='cad';
-  document.getElementById('ntSource').accept=op==='revisions'?'.zip':op==='lira'?'.lir':'.dxf,.dwg';
+  document.getElementById('ntSource').accept=['remarks','revisions'].includes(op)?'.zip':op==='lira'?'.lir':'.dxf,.dwg';
 }
 function retryEngineering(id){
   api('/tasks/'+id+'/engineering/retry',{method:'POST'}).then(()=>{openTask(id);loadBoard();}).catch(alertErr);
