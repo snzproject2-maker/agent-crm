@@ -40,12 +40,11 @@ def command(*args, timeout=30):
 
 
 def classify(name, text):
-    if re.search(r"прачеч|прачка", text, re.I):
-        return "Прачечная"
-    if re.search(r"гараж", text, re.I):
-        return "Гараж со складом"
-    if text:
-        return classify(name, "")
+    for evidence in (text, PurePosixPath(name).name):
+        if re.search(r"прачеч|прачка", evidence, re.I):
+            return "Прачечная"
+        if re.search(r"гараж", evidence, re.I):
+            return "Гараж со складом"
     return "Здание не установлено"
 
 
@@ -102,17 +101,17 @@ def audit(root, source):
             if reg and str(count) != reg["Страниц PDF"].strip():
                 notices.append("Число страниц отличается от реестра")
             text = command("pdftotext", "-f", "1", "-l", "1", "-layout", path, "-").decode(errors="replace")
-            title = bool(re.search(r"РАБОЧИЙ\s+ПРОЕКТ", text, re.I))
+            title = bool(re.search(r"^[ \t]*РАБОЧИЙ[ \t]+ПРОЕКТ[ \t]*$", text, re.I | re.M))
             location = classify(name, text if title else "")
             folder = re.search(r"Том\s*(\d+)", name, re.I)
             volume = re.search(r"\bТом\s+(\d+)\b", text, re.I) if title else None
             code = re.search(r"[А-ЯA-Z0-9/]+/[А-ЯA-Z0-9/\-]+-\d+-(?:КЖ|КМ|АПС)\b", text) if title else None
             if title and code and code[0].split("-")[-1] != section:
-                notices.append("Марка шифра расходится с разделом комплекта")
+                notices.append(f"Шифр {code[0]} на титуле расходится с маркой раздела {section}")
             if folder and volume and folder[1] != volume[1]:
-                notices.append("Номер тома на титуле отличается от папки")
+                notices.append(f"На титуле том {volume[1]}, в папке том {folder[1]}")
             if not title:
-                notices.append("Титул на первой странице не распознан; проверить первый лист")
+                notices.append("Титул на первой странице не распознан; здание проверяется по имени файла и штампу")
             if title and not code:
                 notices.append("Шифр титула требует ручной проверки")
             cover = root / f"first{i}-1.pdf"
@@ -145,6 +144,8 @@ def audit(root, source):
             questions.append(f"  Приложение, стр. {i}: {name}. " + ". ".join(notices))
         if len({item[2] for item in items}) > 1:
             questions.append("  Получены разные файлы. Какой файл или сочетание листов включить в выдачу?")
+        if section == "АПС":
+            questions.append("  Где зафиксирован согласованный алгоритм взаимодействия АПС со смежными системами?")
         questions.append("  Просим подтвердить шифр, номер тома и утверждённую редакцию по ведомости выдачи.\n")
     questions.extend(issues)
     page_rows = [["PDF", "PDF стр.", "Другой PDF", "PDF стр.", "Сравнение"]]
