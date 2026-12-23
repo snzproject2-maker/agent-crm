@@ -251,6 +251,10 @@ def _user_message(user_content: str, user_images: list[dict] | None) -> dict:
     return {"role": "user", "content": parts}
 
 
+def _project_rules() -> str:
+    return "\n\n" + Path(__file__).with_name("project_rules.md").read_text(encoding="utf-8")
+
+
 def build_learning_messages(
     user_content: str,
     history: list[dict],
@@ -262,7 +266,7 @@ def build_learning_messages(
     vision_available: bool = False,
 ) -> list[dict]:
     """messages для LLM: system + последние сообщения + текущее сообщение."""
-    system = (SYSTEM_LEARNING + "\n\nКонтекст базы:\n"
+    system = (SYSTEM_LEARNING + _project_rules() + "\n\nКонтекст базы:\n"
               + knowledge_summary(knowledge_root))
     frags = knowledge_fragments((user_content if knowledge_query is None else knowledge_query)[:2000], knowledge_root, k=4,
                                 index_db_path=index_db_path)
@@ -352,7 +356,7 @@ def build_work_messages(
 ) -> list[dict]:
     """messages для профиля work: system (границы + база + релевантные фрагменты +
     контекст задач) + история + текущее сообщение."""
-    system = SYSTEM_WORK + "\n\nКонтекст базы знаний:\n" + knowledge_summary(knowledge_root)
+    system = SYSTEM_WORK + _project_rules() + "\n\nКонтекст базы знаний:\n" + knowledge_summary(knowledge_root)
     frags = knowledge_fragments((user_content if knowledge_query is None else knowledge_query)[:2000], knowledge_root, k=4,
                                 index_db_path=index_db_path)
     if frags:
@@ -390,7 +394,7 @@ def build_execution_messages(task: dict, knowledge_root: str | Path, *,
     title = str(task.get("title") or "")
     desc = str(task.get("description") or "")
     query = f"{title} {desc}"
-    system = SYSTEM_EXECUTION + "\n\nКонтекст базы знаний:\n" + knowledge_summary(knowledge_root)
+    system = SYSTEM_EXECUTION + _project_rules() + "\n\nКонтекст базы знаний:\n" + knowledge_summary(knowledge_root)
     frags = knowledge_fragments(query, knowledge_root, k=4,
                                 index_db_path=index_db_path)
     if frags:
