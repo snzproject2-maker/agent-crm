@@ -371,6 +371,7 @@ WORK_TOOLS = [
                 "properties": {
                     "task_id": {"type": "integer"},
                     "status": {"type": "string", "enum": ["in_progress", "review"]},
+                    "review_report": {"type": "string", "description": "Ведомость сверки по строкам задания, поля через |"},
                     "comment": {"type": "string"},
                 },
                 "required": ["task_id", "status"],
@@ -387,6 +388,7 @@ WORK_TOOLS = [
                 "properties": {
                     "task_id": {"type": "integer"},
                     "reason": {"type": "string"},
+                    "review_report": {"type": "string", "description": "Ведомость сверки, по одной строке на показатель"},
                 },
                 "required": ["task_id", "reason"],
             },

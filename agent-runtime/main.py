@@ -103,8 +103,8 @@ class CrmClient:
         r.raise_for_status()
         return r.json().get("task", {})
 
-    def move_task(self, tid: int, to: str) -> dict:
-        r = self.s.post(self.base + f"/api/tasks/{tid}/move", json={"to": to}, timeout=15)
+    def move_task(self, tid: int, to: str, review_report: str = "") -> dict:
+        r = self.s.post(self.base + f"/api/tasks/{tid}/move", json={"to": to, "review_report": review_report}, timeout=15)
         if r.status_code >= 400:
             raise RuntimeError(r.json().get("error", r.text[:200]))
         return r.json()
@@ -300,7 +300,10 @@ def execute_work_tool(cfg: dict, crm: CrmClient, state: State, sid: int,
             to = "review"
             comment = str(args.get("reason") or "").strip() or "Готово к проверке"
         try:
-            crm.move_task(tid, to)
+            if task.get("review_spec") and to == "review":
+                crm.move_task(tid, to, args.get("review_report", ""))
+            else:
+                crm.move_task(tid, to)
             if comment:
                 crm.comment_task(tid, comment)
         except (RuntimeError, requests.RequestException) as e:

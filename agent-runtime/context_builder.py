@@ -403,4 +403,10 @@ def build_execution_messages(task: dict, knowledge_root: str | Path, *,
             f"Описание:\n{desc or '(пусто)'}\n\n"
             f"Модуль: {task.get('module') or '—'}, урок: {task.get('lesson_num') or '—'}.\n"
             f"После выполнения переведи задачу в review через request_review.")
+    if task.get("review_spec"):
+        user += ("\nУсловия сверки от постановщика. Строка из трёх полей задаёт решение, "
+                 "из пяти — показатель, А, Б, источник А, источник Б. "
+                 "В request_review передай review_report: в каждой строке название | "
+                 "принятое значение или разность Б минус А | источник(и) из строки через |. "
+                 "Сохрани названия, единицы и ссылки. При отказе исправь ведомость.\n" + task["review_spec"])
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]

@@ -25,6 +25,7 @@ from datetime import datetime, date, timedelta
 
 import paramiko
 import project_space
+import review_check
 from flask import Flask, request, jsonify, session, send_from_directory, send_file, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -227,6 +228,9 @@ def init_db():
         if "tooltips_enabled" not in cols:
             db.execute("ALTER TABLE users ADD COLUMN tooltips_enabled INTEGER NOT NULL DEFAULT 1")
         tcols = [r[1] for r in db.execute("PRAGMA table_info(tasks)").fetchall()]
+        for column in ("review_spec", "review_report"):
+            if column not in tcols:
+                db.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         if "project_file_id" not in tcols:
             db.execute("ALTER TABLE tasks ADD COLUMN project_file_id INTEGER REFERENCES project_files(id)")
         if "operation" not in tcols:
@@ -429,6 +433,14 @@ def api_create_task():
     operation = data.get("operation", "")
     if operation and operation not in ENGINEERING_TYPES:
         return jsonify(error="Неизвестная операция"), 400
+    spec = data.get("review_spec") or ""
+    if spec:
+        if u["role"] not in ("architect", "admin") or operation:
+            return jsonify(error="Условия сверки задаёт архитектор в обычной задаче"), 400
+        try:
+            review_check.expected(spec)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
     fid = data.get("project_file_id") or None
     if operation:
         if fid:
@@ -453,20 +465,22 @@ def api_create_task():
         return jsonify({"error": "нужен заголовок"}), 400
     assignee_id = data.get("assignee_id")
     assignee = q1("SELECT * FROM users WHERE id=?", (assignee_id,)) if assignee_id else None
-    if operation:
+    if operation or (spec and assignee_id == "agent"):
         assignee = q1("SELECT * FROM users WHERE role='agent' AND active=1 ORDER BY id LIMIT 1")
         assignee_id = assignee["id"] if assignee else None
     if not assignee:
         return jsonify({"error": "выберите исполнителя"}), 400
     status = data.get("status") if data.get("status") in STATUS_COL else "queue"
+    if spec and status in ("review", "done"):
+        return jsonify(error="Перед согласованием требуется проверка ведомости"), 400
     if operation:
         status = "queue"
     with _lock, db:
         tid = db.execute(
-            "INSERT INTO tasks(title,description,assignee_id,creator_id,status,module,lesson_num,due,created,updated,operation,project_file_id) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO tasks(title,description,assignee_id,creator_id,status,module,lesson_num,due,created,updated,operation,project_file_id,review_spec) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (title, data.get("description", ""), assignee_id, u["id"], status, data.get("module", "00"),
-             data.get("lesson_num", ""), data.get("due", ""), now(), now(), operation, fid)).lastrowid
+             data.get("lesson_num", ""), data.get("due", ""), now(), now(), operation, fid, spec)).lastrowid
         if operation:
             db.execute("INSERT INTO engineering_jobs(task_id,filename,source,layer) VALUES(?,?,?,?)",
                        (tid, os.path.basename(filename), source, data.get("layer", "").strip()))
@@ -509,7 +523,21 @@ def api_task_move(tid):
     else:
         if new == "done" and t["status"] != "review":
             return jsonify({"error": "в «Готово» можно только с «На проверке»"}), 400
-    q("UPDATE tasks SET status=?, updated=? WHERE id=?", (new, now(), tid))
+    if t["review_spec"]:
+        report = t["review_report"] if new == "done" else ""
+        if new == "review":
+            report = (request.get_json(silent=True) or {}).get("review_report")
+            try:
+                review_check.verify(t["review_spec"], report)
+            except ValueError as exc:
+                return jsonify(error=str(exc)), 422
+        with _lock, db:
+            changed = db.execute("UPDATE tasks SET status=?,updated=?,review_report=? WHERE id=? AND status=?",
+                                 (new, now(), report, tid, t["status"])).rowcount
+            if not changed:
+                return jsonify(error="Статус изменился, обновите карточку"), 409
+    else:
+        q("UPDATE tasks SET status=?, updated=? WHERE id=?", (new, now(), tid))
     log_event(u["id"], f"задача «{t['title']}» → {STATUS_COL[new]}")
     export_board()
     return jsonify({"ok": True, "task": task_full(tid)})
@@ -1188,7 +1216,7 @@ def run_automation():
     if s.get("auto_approve_enabled") == "1":
         hours = int(s.get("auto_approve_hours", "48") or 48)
         cutoff = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M")
-        rows = q("SELECT * FROM tasks WHERE status='review' AND operation='' AND updated<=?", (cutoff,))
+        rows = q("SELECT * FROM tasks WHERE status='review' AND operation='' AND review_spec='' AND updated<=?", (cutoff,))
         for t in rows:
             q("UPDATE tasks SET status='done', auto_approved=1, updated=? WHERE id=?", (now(), t["id"]))
             log_event(agent_id, f"[авто] задача «{t['title']}» принята автоматически "

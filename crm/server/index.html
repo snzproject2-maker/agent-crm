@@ -408,8 +408,14 @@ input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--borde
     <input id="ntTitle" placeholder="Заголовок" style="width:100%;margin:8px 0">
     <textarea id="ntDesc" placeholder="Описание" rows="3" style="width:100%;margin-bottom:8px"></textarea>
     <label>Тип задачи <select id="ntOperation" onchange="taskOperationChanged()">
-      <option value="">Обычная задача</option><option value="lira">ЛИРА · расчёт готовой модели</option>
+      <option value="">Обычная задача</option><option value="check">Сверка по решению архитектора</option><option value="lira">ЛИРА · расчёт готовой модели</option>
       <option value="cad">AutoCAD · таблица объектов чертежа</option></select></label>
+    <div id="reviewInputs" hidden>
+      <label>Условия сверки для агента. Одна строка на показатель, поля через |.
+        <textarea id="ntSpec" rows="5" style="width:100%" placeholder="Участок, м² | 8560 | Решение № 3&#10;Изменение площади, м² | 8560 | 8686 | ЭП.pdf стр. 2 | ГП.pdf стр. 3"></textarea>
+      </label>
+      <small>Для принятого значения укажите решение. Для разности укажите А, Б и страницы двух документов. Сервер проверит Б минус А.</small>
+    </div>
     <div id="engineeringInputs" hidden>
       <label>Исходный файл до 20 МиБ <input type="file" id="ntSource" onchange="this.removeAttribute('data-version')"></label>
       <input id="ntLayer" placeholder="Слой чертежа (все, если пусто)">
@@ -605,6 +611,7 @@ function cardHtml(t){
     <div class="acts">${acts.join('')}</div></div>`;
 }
 function move(id,to){
+  if(to==='review' && TASKS.find(t=>t.id===id)?.review_spec){openTask(id);return;}
   api('/tasks/'+id+'/move',{method:'POST',body:JSON.stringify({to})})
   .then(()=>{loadBoard();if(!document.getElementById('scr-dashboard').classList.contains('hidden'))loadDashboard();})
   .catch(alertErr);
@@ -619,6 +626,11 @@ function openTask(id){
       ${t.engineering?`<p>${t.operation==='lira'?'Расчёт ЛИРЫ':'Объекты AutoCAD'} · ${workspace.fileLink(t.engineering.filename,"/api/tasks/"+id+"/file/source")}</p>
         ${t.engineering.ready?`<a href="/api/tasks/${id}/file/result">Скачать ${t.operation==='lira'?'таблицу перемещений XLSX':'таблицу объектов CSV'}</a>`:''}
         ${t.engineering.error && ME.role!=='student'?`<button class="btn" onclick="retryEngineering(${id})">Повторить операцию</button>`:''}`:''}
+      ${t.review_spec?`<h3>Условия сверки</h3><pre style="white-space:pre-wrap">${escHtml(t.review_spec)}</pre>
+        ${t.review_report?`<h3>Проверенная ведомость</h3><pre style="white-space:pre-wrap">${escHtml(t.review_report)}</pre>`:''}
+        ${t.status==='in_progress'||t.status==='queue'&&ME.role!=='student'?`<label>Результат по каждой строке: показатель | число | источник(и) через |
+          <textarea id="reviewReport" rows="5" style="width:100%"></textarea></label>
+          <button class="btn" onclick="submitReview(${t.id})">Проверить и передать</button>`:''}`:''}
       <h3 style="margin:12px 0 6px">Комментарии</h3>
       ${t.comments.map(c=>`<div class="msg"><b>${c.author}</b> (${c.role}): ${escHtml(c.body)}<br><span style="color:var(--muted);font-size:11px">${c.created}</span></div>`).join('')||'<p style="color:var(--muted)">комментариев нет</p>'}
       <div style="display:flex;gap:8px;margin-top:10px">
@@ -628,6 +640,10 @@ function openTask(id){
       <div style="margin-top:12px"><button class="btn" onclick="closeModal('taskModal')">Закрыть</button></div>`;
     openModal('taskModal');
   }).catch(alertErr);
+}
+function submitReview(id){
+  api('/tasks/'+id+'/move',{method:'POST',body:JSON.stringify({to:'review',review_report:document.getElementById('reviewReport').value})})
+    .then(()=>{openTask(id);loadBoard();}).catch(alertErr);
 }
 function comment(id){
   const b=document.getElementById('tcBody').value;
@@ -641,13 +657,15 @@ function openNewTask(){
     document.getElementById('ntSource').value='';
     delete document.getElementById('ntSource').dataset.version;
     document.getElementById('ntLayer').value='';
+    document.getElementById('ntSpec').value='';
     taskOperationChanged();
     openModal('newTaskModal');
   }).catch(alertErr);
 }
 function taskOperationChanged(){
   const op=document.getElementById('ntOperation').value;
-  document.getElementById('engineeringInputs').hidden=!op;
+  document.getElementById('engineeringInputs').hidden=!['cad','lira'].includes(op);
+  document.getElementById('reviewInputs').hidden=op!=='check';
   document.getElementById('ntStudent').hidden=!!op;
   document.getElementById('ntLayer').hidden=op!=='cad';
   document.getElementById('ntSource').accept=op==='lira'?'.lir':'.dxf,.dwg';
@@ -661,7 +679,12 @@ function createTask(){
     due:document.getElementById('ntDue').value};
   const op=document.getElementById('ntOperation').value;
   let submission;
-  if(op){
+  if(op==='check'){
+    b.review_spec=document.getElementById('ntSpec').value.trim();
+    if(!b.review_spec){alert('Заполните условия сверки');return;}
+    b.assignee_id='agent';
+    submission=api('/tasks',{method:'POST',body:JSON.stringify(b)});
+  }else if(op){
     const file=document.getElementById('ntSource').files[0];
     if(!file){alert('Приложите исходный файл');return;}
     const form=new FormData();
