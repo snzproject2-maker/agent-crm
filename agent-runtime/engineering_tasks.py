@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 
 from engineering_client import invoke
+from revision_audit import audit
 
 MAX_BYTES = 20 * 1024 * 1024
 
@@ -50,9 +51,14 @@ def execute(crm, task):
         with tempfile.TemporaryDirectory(prefix="crm-task-") as root:
             path = Path(root) / ("source" + Path(job["filename"]).suffix.lower())
             path.write_bytes(response.content)
-            action = (calculate(root, path) if task["operation"] == "lira"
-                      else drawing_report(root, path, job["layer"]))
-            name, data, fields["summary"] = asyncio.run(asyncio.wait_for(action, 360))
+            if task["operation"] == "revisions":
+                name, data, fields["summary"] = audit(Path(root), path)
+            else:
+                action = (calculate(root, path) if task["operation"] == "lira"
+                          else drawing_report(root, path, job["layer"]))
+                name, data, fields["summary"] = asyncio.run(asyncio.wait_for(action, 360))
+            if len(data) > MAX_BYTES:
+                raise ValueError("Результат превышает предел CRM 20 МиБ")
             files = {"result": (name, data)}
     except Exception as exc:
         fields["error"] = f"Операция прервана: {exc or type(exc).__name__}"

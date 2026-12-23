@@ -561,8 +561,8 @@ def api_task_comment(tid):
     return jsonify({"ok": True, "task": task_full(tid)})
 
 
-ENGINEERING_TYPES = {"lira": {".lir"}, "cad": {".dwg", ".dxf"}}
-ENGINEERING_RESULTS = {"lira": "displacements.xlsx", "cad": "objects.csv"}
+ENGINEERING_TYPES = {"revisions": {".zip"}, "lira": {".lir"}, "cad": {".dwg", ".dxf"}}
+ENGINEERING_RESULTS = {"revisions": "revision-audit.zip", "lira": "displacements.xlsx", "cad": "objects.csv"}
 
 
 def valid_engineering_result(operation, data):
@@ -574,6 +574,11 @@ def valid_engineering_result(operation, data):
             return False
     try:
         with ZipFile(io.BytesIO(data)) as book:
+            if operation == "revisions":
+                required = {"Ведомость редакций.csv", "Первые листы.pdf", "Запрос ГИП.txt", "Сопоставление страниц.csv"}
+                return (len(book.infolist()) == 4 and set(book.namelist()) == required
+                        and all(0 < f.file_size <= 32 * 1024**2 for f in book.infolist())
+                        and book.testzip() is None and book.read("Первые листы.pdf").startswith(b"%PDF-"))
             sheet = book.getinfo("worksheets/sheet1.xml")
             return 0 < sheet.file_size <= 32 * 1024 * 1024 and bool(book.read(sheet))
     except (BadZipFile, KeyError, OSError, RuntimeError, ValueError):
